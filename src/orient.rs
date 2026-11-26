@@ -174,6 +174,38 @@ pub fn candidates(name: &str, prop: &str, click: &Click, facing: Facing, half: H
     }
 }
 
+
+/// The properties of a block's mirror image across the plane `axis` (x, y or z): directions
+/// across it swap, a stair or slab turns over for y, and a left/right (stair corners, door
+/// hinges) flips for the two horizontal axes.
+pub fn mirror_props(props: &mut [(String, String)], axis: char) {
+    let flip = |v: &str, a: &str, b: &str| -> Option<String> {
+        if v == a { Some(b.to_string()) } else if v == b { Some(a.to_string()) } else { None }
+    };
+    for (k, v) in props.iter_mut() {
+        let new = match (k.as_str(), axis) {
+            ("facing", 'x') => flip(v, "east", "west"),
+            ("facing", 'z') => flip(v, "north", "south"),
+            ("facing", 'y') => flip(v, "up", "down"),
+            ("half" | "type", 'y') => flip(v, "top", "bottom"),
+            ("hinge", 'x' | 'z') => flip(v, "left", "right"),
+            ("shape", 'x' | 'z') => {
+                if v.ends_with("_left") {
+                    Some(v.replace("_left", "_right"))
+                } else if v.ends_with("_right") {
+                    Some(v.replace("_right", "_left"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(n) = new {
+            *v = n;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +276,23 @@ mod tests {
             assert_eq!(Dir::parse(d.name()), Some(d));
             assert_eq!(d.opposite().opposite(), d);
         }
+    }
+
+    #[test]
+    fn mirror_images_swap_directions_across_their_plane() {
+        let mut p = vec![("facing".to_string(), "east".to_string()), ("half".to_string(), "bottom".to_string()), ("shape".to_string(), "inner_left".to_string())];
+        mirror_props(&mut p, 'x');
+        assert_eq!(p[0].1, "west");
+        assert_eq!(p[1].1, "bottom", "an x mirror does not turn a stair over");
+        assert_eq!(p[2].1, "inner_right");
+        mirror_props(&mut p, 'y');
+        assert_eq!(p[1].1, "top");
+        assert_eq!(p[0].1, "west", "a y mirror leaves a horizontal facing alone");
+        let mut v = vec![("facing".to_string(), "up".to_string())];
+        mirror_props(&mut v, 'y');
+        assert_eq!(v[0].1, "down");
+        let mut z = vec![("facing".to_string(), "north".to_string()), ("axis".to_string(), "z".to_string())];
+        mirror_props(&mut z, 'z');
+        assert_eq!((z[0].1.as_str(), z[1].1.as_str()), ("south", "z"));
     }
 }

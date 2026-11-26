@@ -2,5 +2,6 @@
   "effortless_building.key.open_menu": "Effortless Building: открыть меню",
   "effortless_building.key.next_mode": "Effortless Building: следующий режим",
   "effortless_building.key.next_facing": "Effortless Building: следующее направление",
-  "effortless_building.key.undo": "Effortless Building: отменить постройку"
+  "effortless_building.key.undo": "Effortless Building: отменить постройку",
+  "effortless_building.key.radial": "Effortless Building: круговое меню (удерживай)"
 }

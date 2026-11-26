@@ -16,10 +16,14 @@ pub enum Mode {
     Floor,
     /// The box with A and B as opposite corners; filled or hollow.
     Cube,
+    /// A horizontal disc (or ring) around A through B, at A's height.
+    Circle,
+    /// A ball (or shell) around A through B.
+    Sphere,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 5] = [Mode::Off, Mode::Line, Mode::Wall, Mode::Floor, Mode::Cube];
+    pub const ALL: [Mode; 7] = [Mode::Off, Mode::Line, Mode::Wall, Mode::Floor, Mode::Cube, Mode::Circle, Mode::Sphere];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -28,6 +32,8 @@ impl Mode {
             Mode::Wall => "wall",
             Mode::Floor => "floor",
             Mode::Cube => "cube",
+            Mode::Circle => "circle",
+            Mode::Sphere => "sphere",
         }
     }
 
@@ -70,6 +76,7 @@ pub fn shape(mode: Mode, a: [i32; 3], b: [i32; 3], hollow: bool) -> Option<Vec<[
             }
             v
         }
+        Mode::Circle | Mode::Sphere => round(mode == Mode::Sphere, a, b, hollow)?,
         Mode::Cube => {
             let (xs, ys, zs) = (span(a[0], b[0]), span(a[1], b[1]), span(a[2], b[2]));
             let count = (xs.clone().count()).saturating_mul(ys.clone().count()).saturating_mul(zs.clone().count());
@@ -96,6 +103,86 @@ pub fn shape(mode: Mode, a: [i32; 3], b: [i32; 3], hollow: bool) -> Option<Vec<[
     out.sort_by_key(|p| (p[1], p[0], p[2]));
     out.dedup();
     Some(out)
+}
+
+
+/// A disc or ball around `a` that reaches `b` (a circle stays at `a`'s height and measures across
+/// the ground only); `hollow` keeps just the rim or shell.
+fn round(ball: bool, a: [i32; 3], b: [i32; 3], hollow: bool) -> Option<Vec<[i32; 3]>> {
+    let d = [f64::from(b[0] - a[0]), if ball { f64::from(b[1] - a[1]) } else { 0.0 }, f64::from(b[2] - a[2])];
+    let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().round() as i32;
+    if r > 64 {
+        return None;
+    }
+    let rf = f64::from(r);
+    let mut v = Vec::new();
+    for dy in if ball { -r..=r } else { 0..=0 } {
+        for dx in -r..=r {
+            for dz in -r..=r {
+                let dist = (f64::from(dx * dx + dy * dy + dz * dz)).sqrt();
+                let inside = if hollow { (dist - rf).abs() < 0.5 } else { dist <= rf + 0.3 };
+                if inside {
+                    v.push([a[0] + dx, a[1] + dy, a[2] + dz]);
+                }
+            }
+        }
+    }
+    Some(v)
+}
+
+/// A mirror: the plane `axis` (x, y or z) = `at`, through the middle of block `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mirror {
+    pub axis: char,
+    pub at: i32,
+}
+
+impl Mirror {
+    pub fn bit(self) -> u8 {
+        1
+    }
+
+    fn reflect(self, p: [i32; 3]) -> [i32; 3] {
+        let mut q = p;
+        let k = match self.axis {
+            'x' => 0,
+            'y' => 1,
+            _ => 2,
+        };
+        q[k] = 2 * self.at - p[k];
+        q
+    }
+}
+
+/// `count` copies of a shape, each moved `offset` further than the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Array {
+    pub count: u32,
+    pub offset: [i32; 3],
+}
+
+/// The shape with its array copies and mirror image; each block comes with `1` when it is a
+/// reflection (its facing has to be mirrored too) or `0`. `None` when that is more than
+/// [`MAX_BLOCKS`] blocks.
+pub fn expand(base: &[[i32; 3]], array: Option<Array>, mirror: Option<Mirror>) -> Option<Vec<([i32; 3], u8)>> {
+    let copies = array.map_or(1, |a| a.count.clamp(1, 64)) as usize;
+    if base.len().saturating_mul(copies).saturating_mul(2) > MAX_BLOCKS * 4 {
+        return None;
+    }
+    let mut out: Vec<([i32; 3], u8)> = Vec::new();
+    for i in 0..copies {
+        let shift = array.map_or([0; 3], |a| [a.offset[0] * i as i32, a.offset[1] * i as i32, a.offset[2] * i as i32]);
+        for p in base {
+            let q = [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+            out.push((q, 0));
+            if let Some(m) = mirror {
+                out.push((m.reflect(q), m.bit()));
+            }
+        }
+    }
+    out.sort_by_key(|(p, mask)| (p[1], p[0], p[2], *mask));
+    out.dedup_by_key(|(p, _)| *p);
+    (out.len() <= MAX_BLOCKS).then_some(out)
 }
 
 /// Every block a straight line from `a` to `b` passes, the way a 3D Bresenham walks: step along
@@ -178,11 +265,56 @@ mod tests {
         assert!(shape(Mode::Cube, [0, 0, 0], [100_000, 100_000, 100_000], true).is_none());
     }
 
+
+    #[test]
+    fn a_circle_is_flat_and_round() {
+        let disc = shape(Mode::Circle, [0, 5, 0], [3, 9, 0], false).unwrap();
+        assert!(disc.iter().all(|p| p[1] == 5), "a circle stays at the height of its centre");
+        assert!(disc.contains(&[0, 5, 0]) && disc.contains(&[3, 5, 0]) && disc.contains(&[0, 5, -3]));
+        assert!(!disc.contains(&[3, 5, 3]), "the corner is beyond the radius");
+        let ring = shape(Mode::Circle, [0, 5, 0], [3, 5, 0], true).unwrap();
+        assert!(ring.len() < disc.len() && !ring.contains(&[0, 5, 0]) && ring.contains(&[3, 5, 0]));
+    }
+
+    #[test]
+    fn a_sphere_has_height_and_a_hollow_shell() {
+        let ball = shape(Mode::Sphere, [0, 0, 0], [0, 4, 0], false).unwrap();
+        assert!(ball.contains(&[0, 4, 0]) && ball.contains(&[0, -4, 0]) && ball.contains(&[0, 0, 0]));
+        let shell = shape(Mode::Sphere, [0, 0, 0], [0, 4, 0], true).unwrap();
+        assert!(shell.len() < ball.len() && !shell.contains(&[0, 0, 0]) && shell.contains(&[4, 0, 0]));
+        assert!(shape(Mode::Sphere, [0, 0, 0], [0, 100, 0], false).is_none());
+    }
+
+    #[test]
+    fn arrays_repeat_a_shape_by_the_offset() {
+        let base = [[0, 0, 0], [1, 0, 0]];
+        let out = expand(&base, Some(Array { count: 3, offset: [0, 2, 0] }), None).unwrap();
+        assert_eq!(out.len(), 6);
+        assert!(out.iter().any(|(p, _)| *p == [1, 4, 0]));
+        assert!(out.iter().all(|(_, m)| *m == 0));
+    }
+
+    #[test]
+    fn mirrors_reflect_across_the_plane_and_mark_the_copies() {
+        let out = expand(&[[2, 0, 0]], None, Some(Mirror { axis: 'x', at: 0 })).unwrap();
+        assert_eq!(out, vec![([-2, 0, 0], 1), ([2, 0, 0], 0)]);
+        let on_plane = expand(&[[0, 0, 0]], None, Some(Mirror { axis: 'x', at: 0 })).unwrap();
+        assert_eq!(on_plane.len(), 1, "a block on the plane is its own reflection");
+        let z = expand(&[[0, 0, 3]], None, Some(Mirror { axis: 'z', at: 1 })).unwrap();
+        assert!(z.contains(&([0, 0, -1], 1)));
+    }
+
+    #[test]
+    fn expanding_too_much_gives_nothing() {
+        let big: Vec<[i32; 3]> = (0..5000).map(|i| [i, 0, 0]).collect();
+        assert!(expand(&big, Some(Array { count: 10, offset: [0, 1, 0] }), Some(Mirror { axis: 'x', at: 0 })).is_none());
+    }
+
     #[test]
     fn modes_round_trip_by_name() {
         for m in Mode::ALL {
             assert_eq!(Mode::parse(m.name()), Some(m));
         }
-        assert_eq!(Mode::parse("circle"), None);
+        assert_eq!(Mode::parse("triangle"), None);
     }
 }

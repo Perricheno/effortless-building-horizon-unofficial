@@ -10,11 +10,13 @@
 //!
 //! The geometry is in `shapes.rs`, the facing rules in `orient.rs`.
 mod orient;
+mod radial;
 mod shapes;
 
 use mod_api::{self, *};
-use orient::{Click, Dir, Facing, Half, candidates, parse_state, state_string};
-use shapes::{MAX_BLOCKS, Mode, shape};
+use radial::Ring;
+use orient::{Click, Dir, Facing, Half, candidates, mirror_props, parse_state, state_string};
+use shapes::{Array, MAX_BLOCKS, Mirror, Mode, expand, shape};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -26,6 +28,43 @@ const KEYS: [(&str, &str, &str); 4] = [
     ("next_facing", "eb facing next", "key.keyboard.y"),
     ("undo", "eb undo", "key.keyboard.u"),
 ];
+/// The radial menu: its key, and its sectors (icon, label, the command a pick sends).
+const RADIAL_KEY: &str = "key.keyboard.left.alt";
+const SECTORS: [(&str, &str, &str); 12] = [
+    ("barrier", "Выкл", "eb mode off"),
+    ("blaze_rod", "Линия", "eb mode line"),
+    ("bricks", "Стена", "eb mode wall"),
+    ("smooth_stone_slab", "Пол", "eb mode floor"),
+    ("stone", "Куб", "eb mode cube"),
+    ("clock", "Круг", "eb mode circle"),
+    ("snowball", "Шар", "eb mode sphere"),
+    ("glass", "Полый / сплошной", "eb shell"),
+    ("compass", "Направление", "eb facing next"),
+    ("oak_stairs", "Верх / низ", "eb half next"),
+    ("glass_pane", "Зеркало", "eb mirror next"),
+    ("tnt", "Отменить", "eb undo"),
+];
+
+/// What the radial menu's screen shares between the render, the mouse and the tick.
+#[derive(Default)]
+struct Radial {
+    /// Alt was down when it opened: letting go picks the sector under the mouse.
+    hold: bool,
+    hover: Option<usize>,
+    /// The screen is to close now, with this pick (if any).
+    close: Option<Option<usize>>,
+}
+
+static RADIAL: Mutex<Radial> = Mutex::new(Radial { hold: false, hover: None, close: None });
+
+fn radial() -> std::sync::MutexGuard<'static, Radial> {
+    RADIAL.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn ours(host: &dyn ClientHost) -> bool {
+    host.mod_screen() == Some(ID)
+}
+
 /// How far the preview aims.
 const REACH: f64 = 8.0;
 /// At most this many preview particles per refresh.
@@ -40,6 +79,8 @@ struct State {
     half: Half,
     preview: bool,
     sync: bool,
+    mirror: Option<Mirror>,
+    array: Option<Array>,
     /// Point A of a build in progress, and the dimension it was set in.
     first: Option<([i32; 3], String)>,
     /// The last build, for `/eb undo` and the debug-stick sync.
@@ -58,6 +99,8 @@ impl Default for State {
             half: Half::Auto,
             preview: true,
             sync: true,
+            mirror: None,
+            array: None,
             first: None,
             last: None,
             stick: None,
@@ -90,6 +133,8 @@ fn mode_word(m: Mode) -> &'static str {
         Mode::Wall => "стена",
         Mode::Floor => "пол",
         Mode::Cube => "куб",
+        Mode::Circle => "круг",
+        Mode::Sphere => "шар",
     }
 }
 
@@ -120,20 +165,31 @@ fn on_off(b: bool) -> &'static str {
     if b { "вкл" } else { "выкл" }
 }
 
+fn mirror_word(m: Option<Mirror>) -> String {
+    m.map_or("выкл".to_string(), |m| format!("плоскость {} = {}", m.axis, m.at))
+}
+
+fn array_word(a: Option<Array>) -> String {
+    a.map_or("выкл".to_string(), |a| format!("{} шт., шаг {} {} {}", a.count, a.offset[0], a.offset[1], a.offset[2]))
+}
+
 fn describe(s: &State) -> String {
     format!(
-        "Режим: {} | куб: {} | направление: {} | верх/низ: {} | предпросмотр: {} | синхр. с палкой отладки: {}",
+        "Режим: {} | куб/круг/шар: {} | направление: {} | верх/низ: {} | предпросмотр: {} | синхр. с палкой отладки: {} | зеркало: {} | массив: {}",
         mode_word(s.mode),
         if s.hollow { "полый" } else { "сплошной" },
         facing_word(s.facing),
         half_word(s.half),
         on_off(s.preview),
         on_off(s.sync),
+        mirror_word(s.mirror),
+        array_word(s.array),
     )
 }
 
-const HELP: &str = "/eb menu, /eb mode <line|wall|floor|cube|off|next>, /eb facing <auto|up|down|north|south|east|west|next>, \
-/eb half <auto|bottom|top|next>, /eb hollow, /eb fill, /eb preview, /eb sync, /eb undo, /eb cancel. \
+const HELP: &str = "/eb menu, /eb mode <line|wall|floor|cube|circle|sphere|off|next>, /eb facing <auto|up|down|north|south|east|west|next>, \
+/eb half <auto|bottom|top|next>, /eb mirror <x|y|z|off>, /eb array <число> <dx> <dy> <dz>, /eb array off, \
+/eb hollow, /eb fill, /eb preview, /eb sync, /eb undo, /eb cancel. Круг и шар: A — центр, B — край. \
 Два клика правой кнопкой блоком в руке строят фигуру.";
 
 // ------------------------------------------------------------------ helpers
@@ -209,7 +265,7 @@ fn replaceable(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> bool {
 /// The state a held item places, set by the click and the player's choices: the default state
 /// of the item's block, each property the rules decide given the first value the block accepts.
 /// Also the block's name, and the item's.
-fn build_state(host: &dyn Host, item: &str, click: &Click, facing: Facing, half: Half) -> Option<(BlockState, String)> {
+fn build_state(host: &dyn Host, item: &str, click: &Click, facing: Facing, half: Half) -> Option<(BlockState, String, Vec<(String, String)>)> {
     let key = host.item_key(&Identifier::parse(item).ok()?)?;
     let block = host.item_block(key)?;
     let default = host.block_state_default(block)?;
@@ -229,7 +285,14 @@ fn build_state(host: &dyn Host, item: &str, click: &Click, facing: Facing, half:
         }
     }
     let state = host.block_state_id(&state_string(&name, &props))?;
-    Some((state, name))
+    Some((state, name, props))
+}
+
+/// The state of the mirror image of a block with these properties, across plane `axis`.
+fn mirrored_state(host: &dyn Host, name: &str, props: &[(String, String)], axis: char) -> Option<BlockState> {
+    let mut mirrored = props.to_vec();
+    mirror_props(&mut mirrored, axis);
+    host.block_state_id(&state_string(name, &mirrored))
 }
 
 /// Takes `count` of `item` out of the player's inventory.
@@ -322,6 +385,8 @@ fn menu_items(host: &dyn Host, s: &State) -> Vec<Option<ItemStack>> {
         (12, Mode::Wall, "bricks", "Стена"),
         (13, Mode::Floor, "smooth_stone_slab", "Пол"),
         (14, Mode::Cube, "stone", "Куб"),
+        (16, Mode::Circle, "clock", "Круг (A — центр, B — край)"),
+        (17, Mode::Sphere, "snowball", "Шар (A — центр, B — край)"),
     ];
     for (slot, mode, id, name) in modes {
         items[slot] = icon(host, &format!("minecraft:{id}"), name, &mark(s.mode == mode));
@@ -329,7 +394,7 @@ fn menu_items(host: &dyn Host, s: &State) -> Vec<Option<ItemStack>> {
     items[15] = icon(
         host,
         if s.hollow { "minecraft:glass" } else { "minecraft:cobblestone" },
-        &format!("Куб: {}", if s.hollow { "полый" } else { "сплошной" }),
+        &format!("Куб, круг, шар: {}", if s.hollow { "полые" } else { "сплошные" }),
         &["Клик: переключить".to_string()],
     );
     items[19] = icon(
@@ -352,6 +417,18 @@ fn menu_items(host: &dyn Host, s: &State) -> Vec<Option<ItemStack>> {
         &["Палка, применённая к блоку последней".to_string(), "постройки, меняет все такие блоки.".to_string()],
     );
     items[23] = icon(host, "minecraft:tnt", "Отменить последнюю постройку", &[]);
+    items[24] = icon(
+        host,
+        "minecraft:glass_pane",
+        &format!("Зеркало: {}", mirror_word(s.mirror)),
+        &["Клик: x, y, z, выкл. Плоскость проходит".to_string(), "через блок, на котором ты стоишь.".to_string()],
+    );
+    items[25] = icon(
+        host,
+        "minecraft:piston",
+        &format!("Массив: {}", array_word(s.array)),
+        &["Задаётся командой:".to_string(), "/eb array <число> <dx> <dy> <dz>".to_string(), "Клик: выключить".to_string()],
+    );
     items[26] = icon(host, "minecraft:arrow", "Закрыть", &[]);
     items
 }
@@ -374,6 +451,9 @@ impl Hooks for EffortlessBuilding {
             k.label = format!("{ID}.key.{id}");
             r.register_key_mapping(k);
         }
+        let mut k = KeyRegistration::new("radial", RADIAL_KEY);
+        k.label = format!("{ID}.key.radial");
+        r.register_key_mapping(k);
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
@@ -384,6 +464,69 @@ impl Hooks for EffortlessBuilding {
             if host.consume_click(ID, id) {
                 let _ = host.send_chat(&format!("/{command}"));
             }
+        }
+        if host.consume_click(ID, "radial") && !ours(&*host) {
+            radial().hold = host.is_key_down(RADIAL_KEY);
+            radial().close = None;
+            host.mod_screen_open(ID);
+        }
+        if ours(&*host) {
+            // Letting go of Alt picks what the mouse is over.
+            let released = radial().hold && !host.is_key_down(RADIAL_KEY);
+            if released {
+                let hover = radial().hover;
+                radial().close = Some(hover);
+            }
+        }
+        let closing = radial().close.take();
+        if let Some(pick) = closing {
+            host.mod_screen_close(ID);
+            if let Some((_, _, command)) = pick.and_then(|i| SECTORS.get(i)) {
+                let _ = host.send_chat(&format!("/{command}"));
+            }
+        }
+    }
+
+    // ---- client: the radial menu's screen
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        if !ours(host) {
+            return;
+        }
+        let mouse = event.screen.mouse;
+        let size = event.draw.size();
+        let ring = Ring { center: [size[0] / 2.0, size[1] / 2.0], inner: 30.0, outer: 90.0, count: SECTORS.len() };
+        let hover = ring.hovered(mouse);
+        radial().hover = hover;
+        let draw = &mut *event.draw;
+        for (i, (item, _, _)) in SECTORS.iter().enumerate() {
+            let color = if hover == Some(i) { 0xD0FFB020 } else { 0xA0181818 };
+            for quad in ring.quads(i, 6, 0.05) {
+                draw.quad(quad, color);
+            }
+            if let Some(key) = Identifier::parse(&format!("minecraft:{item}")).ok().and_then(|id| host.item_key(&id)) {
+                let at = ring.middle(i);
+                draw.item(key, [at[0] - 12.0, at[1] - 12.0], 1.5);
+            }
+        }
+        let label = hover.and_then(|i| SECTORS.get(i)).map_or("Effortless Building", |(_, name, _)| *name);
+        let width = draw.text_width(label);
+        draw.text(label, [ring.center[0] - width / 2.0, ring.center[1] - 4.0], 0xFFFFFFFF, true);
+    }
+
+    fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+        if !ours(host) {
+            return Flow::Continue;
+        }
+        let mut r = radial();
+        if event.button == 0 {
+            r.close = Some(r.hover);
+        }
+        Flow::Cancel
+    }
+
+    fn screen_closing(&self, host: &dyn ClientHost, _event: &mut ScreenClosingEvent<'_>) {
+        if ours(host) {
+            *radial() = Radial::default();
         }
     }
 
@@ -399,6 +542,8 @@ impl Hooks for EffortlessBuilding {
         for d in Dir::ALL {
             all.push(format!("eb facing {}", d.name()));
         }
+        all.extend(["eb mirror x", "eb mirror y", "eb mirror z", "eb mirror off", "eb mirror next", "eb array off", "eb shell"].map(String::from));
+        all.push("eb array <count:integer> <dx:integer> <dy:integer> <dz:integer>".to_string());
         all.extend(["eb facing auto", "eb facing next", "eb half auto", "eb half bottom", "eb half top", "eb half next"].map(String::from));
         for c in all {
             e.commands.push(Command::new(&c));
@@ -457,13 +602,62 @@ impl Hooks for EffortlessBuilding {
                 };
                 format!("Верх/низ: {}", half_word(state.half))
             }
+            ["eb", "shell"] => {
+                state.hollow = !state.hollow;
+                format!("Куб, круг и шар: {}", if state.hollow { "полые" } else { "сплошные" })
+            }
+            ["eb", "mirror", "next"] => {
+                let here = player.entity().block_position(&*host).unwrap_or([0, 0, 0]);
+                state.mirror = match state.mirror.map(|m| m.axis) {
+                    None => Some(Mirror { axis: 'x', at: here[0] }),
+                    Some('x') => Some(Mirror { axis: 'y', at: here[1] }),
+                    Some('y') => Some(Mirror { axis: 'z', at: here[2] }),
+                    _ => None,
+                };
+                format!("Зеркало: {}", mirror_word(state.mirror))
+            }
+            ["eb", "mirror", name] => match *name {
+                "off" => {
+                    state.mirror = None;
+                    "Зеркало: выкл".to_string()
+                }
+                axis @ ("x" | "y" | "z") => {
+                    let here = player.entity().block_position(&*host).unwrap_or([0, 0, 0]);
+                    let k = match axis {
+                        "x" => 0,
+                        "y" => 1,
+                        _ => 2,
+                    };
+                    let m = Mirror { axis: axis.chars().next().unwrap_or('x'), at: here[k] };
+                    state.mirror = Some(m);
+                    format!("Зеркало: {}", mirror_word(state.mirror))
+                }
+                other => format!("Неизвестная ось: {other}"),
+            },
+            ["eb", "array", "off"] => {
+                state.array = None;
+                "Массив: выкл".to_string()
+            }
+            ["eb", "array"] => {
+                let arg = |name: &str| match e.command.argument(name) {
+                    Some(CommandArgumentValue::Integer(n)) => Some(*n as i64),
+                    _ => None,
+                };
+                match (arg("count"), arg("dx"), arg("dy"), arg("dz")) {
+                    (Some(c), Some(x), Some(y), Some(z)) if (1..=64).contains(&c) => {
+                        state.array = Some(Array { count: c as u32, offset: [x as i32, y as i32, z as i32] });
+                        format!("Массив: {}", array_word(state.array))
+                    }
+                    _ => "Массив: число копий от 1 до 64, затем шаг по x, y, z".to_string(),
+                }
+            }
             ["eb", "hollow"] => {
                 state.hollow = true;
-                "Куб: полый".to_string()
+                "Куб, круг и шар: полые".to_string()
             }
             ["eb", "fill"] => {
                 state.hollow = false;
-                "Куб: сплошной".to_string()
+                "Куб, круг и шар: сплошные".to_string()
             }
             ["eb", "preview"] => {
                 state.preview = !state.preview;
@@ -536,7 +730,7 @@ impl Hooks for EffortlessBuilding {
                 return Flow::Cancel;
             }
         };
-        let Some(positions) = shape(state.mode, first, at, state.hollow) else {
+        let Some(positions) = shape(state.mode, first, at, state.hollow).and_then(|p| expand(&p, state.array, state.mirror)) else {
             say(host, player, format!("Слишком большая постройка: не больше {MAX_BLOCKS} блоков"));
             return Flow::Cancel;
         };
@@ -547,7 +741,7 @@ impl Hooks for EffortlessBuilding {
             look: Dir::from_look(entity.view_vector(&*host).unwrap_or([0.0, 0.0, 1.0])),
             look_h: entity.direction(&*host).and_then(Dir::parse).unwrap_or(Dir::North),
         };
-        let Some((block_state, block)) = build_state(&*host, &item, &ctx, state.facing, state.half) else {
+        let Some((block_state, block, props)) = build_state(&*host, &item, &ctx, state.facing, state.half) else {
             say(host, player, "Этот предмет не ставится как блок");
             return Flow::Cancel;
         };
@@ -560,12 +754,15 @@ impl Hooks for EffortlessBuilding {
                 .map(|slots| slots.iter().filter(|(_, s)| s.item().id(&*host) == item).map(|(_, s)| s.count()).sum())
                 .unwrap_or(0)
         };
+        // A reflected block faces the mirrored way; one that can't be mirrored is placed as it is.
+        let mirror_state = state.mirror.and_then(|m| mirrored_state(&*host, &block, &props, m.axis));
         let mut placed = Vec::new();
-        for &pos in &positions {
+        for &(pos, mirrored) in &positions {
             if placed.len() as u32 >= in_hand {
                 break;
             }
-            if replaceable(&*host, level, pos) && player.place_block(host, level, pos, block_state, true).is_ok() {
+            let chosen = if mirrored != 0 { mirror_state.unwrap_or(block_state) } else { block_state };
+            if replaceable(&*host, level, pos) && player.place_block(host, level, pos, chosen, true).is_ok() {
                 placed.push(pos);
             }
         }
@@ -596,6 +793,19 @@ impl Hooks for EffortlessBuilding {
             12 => state.mode = Mode::Wall,
             13 => state.mode = Mode::Floor,
             14 => state.mode = Mode::Cube,
+            16 => state.mode = Mode::Circle,
+            17 => state.mode = Mode::Sphere,
+            24 => {
+                let here = host.player(e.uuid).and_then(|p| p.entity().block_position(&*host)).unwrap_or([0, 0, 0]);
+                let next = |axis: char, k: usize| Some(Mirror { axis, at: here[k] });
+                state.mirror = match state.mirror.map(|m| m.axis) {
+                    None => next('x', 0),
+                    Some('x') => next('y', 1),
+                    Some('y') => next('z', 2),
+                    _ => None,
+                };
+            }
+            25 => state.array = None,
             15 => state.hollow = !state.hollow,
             19 => state.facing = nearest(state.facing),
             20 => state.half = state.half.next(),
@@ -614,7 +824,7 @@ impl Hooks for EffortlessBuilding {
             }
             _ => return,
         }
-        if matches!(e.slot, 10..=14) {
+        if matches!(e.slot, 10..=14 | 16 | 17) {
             state.first = None;
         }
         let items = menu_items(&*host, state);
@@ -665,6 +875,8 @@ impl Hooks for EffortlessBuilding {
             if let Some((a, d)) = &state.first
                 && *d == dim
                 && let Some(all) = shape(state.mode, *a, target, state.hollow)
+                    .and_then(|p| expand(&p, state.array, state.mirror))
+                    .map(|v| v.into_iter().map(|(p, _)| p).collect::<Vec<_>>())
             {
                 let stride = all.len().div_ceil(PREVIEW_POINTS).max(1);
                 points = all.into_iter().step_by(stride).collect();
