@@ -10,6 +10,7 @@
 //!
 //! The geometry is in `shapes.rs`, the facing rules in `orient.rs`.
 mod orient;
+pub mod preview;
 mod radial;
 mod shapes;
 
@@ -82,13 +83,41 @@ const REACH: f64 = 8.0;
 const PREVIEW_POINTS: usize = 80;
 const DEBUG_STICK: &str = "minecraft:debug_stick";
 
+/// How the shape is shown while you aim.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum PreviewMode {
+    /// Translucent ghost blocks (drawn by the render mixin).
+    #[default]
+    Ghost,
+    Particles,
+    Off,
+}
+
+impl PreviewMode {
+    fn next(self) -> PreviewMode {
+        match self {
+            PreviewMode::Ghost => PreviewMode::Particles,
+            PreviewMode::Particles => PreviewMode::Off,
+            PreviewMode::Off => PreviewMode::Ghost,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            PreviewMode::Ghost => "призраки",
+            PreviewMode::Particles => "частицы",
+            PreviewMode::Off => "выкл",
+        }
+    }
+}
+
 /// One player's settings and what they are in the middle of.
 struct State {
     mode: Mode,
     hollow: bool,
     facing: Facing,
     half: Half,
-    preview: bool,
+    preview: PreviewMode,
     sync: bool,
     mirror: Option<Mirror>,
     array: Option<Array>,
@@ -108,7 +137,7 @@ impl Default for State {
             hollow: false,
             facing: None,
             half: Half::Auto,
-            preview: true,
+            preview: PreviewMode::Ghost,
             sync: true,
             mirror: None,
             array: None,
@@ -191,7 +220,7 @@ fn describe(s: &State) -> String {
         if s.hollow { "полый" } else { "сплошной" },
         facing_word(s.facing),
         half_word(s.half),
-        on_off(s.preview),
+        s.preview.word(),
         on_off(s.sync),
         mirror_word(s.mirror),
         array_word(s.array),
@@ -420,7 +449,7 @@ fn menu_items(host: &dyn Host, s: &State) -> Vec<Option<ItemStack>> {
         &format!("Верх/низ: {}", half_word(s.half)),
         &["Клик: следующее. Ступени, плиты, люки".to_string()],
     );
-    items[21] = icon(host, "minecraft:spyglass", &format!("Предпросмотр: {}", on_off(s.preview)), &["Клик: переключить".to_string()]);
+    items[21] = icon(host, "minecraft:spyglass", &format!("Предпросмотр: {}", s.preview.word()), &["Клик: призраки, частицы, выкл".to_string()]);
     items[22] = icon(
         host,
         "minecraft:debug_stick",
@@ -709,8 +738,8 @@ impl Hooks for EffortlessBuilding {
                 "Куб, круг и шар: сплошные".to_string()
             }
             ["eb", "preview"] => {
-                state.preview = !state.preview;
-                format!("Предпросмотр: {}", on_off(state.preview))
+                state.preview = state.preview.next();
+                format!("Предпросмотр: {}", state.preview.word())
             }
             ["eb", "sync"] => {
                 state.sync = !state.sync;
@@ -858,7 +887,7 @@ impl Hooks for EffortlessBuilding {
             15 => state.hollow = !state.hollow,
             19 => state.facing = nearest(state.facing),
             20 => state.half = state.half.next(),
-            21 => state.preview = !state.preview,
+            21 => state.preview = state.preview.next(),
             22 => state.sync = !state.sync,
             23 => {
                 if let (Some(build), Some(player)) = (state.last.take(), host.player(e.uuid)) {
@@ -889,10 +918,10 @@ impl Hooks for EffortlessBuilding {
         if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
             return;
         }
-        let refresh = {
+        let tick = {
             let mut t = self.tick.lock().unwrap_or_else(|p| p.into_inner());
             *t += 1;
-            *t % 5 == 0
+            *t
         };
         let mut players = self.players.lock().unwrap_or_else(|p| p.into_inner());
         for (&uuid, state) in players.iter_mut() {
@@ -902,11 +931,21 @@ impl Hooks for EffortlessBuilding {
             {
                 say(host, player, text);
             }
-            if !refresh || state.mode == Mode::Off || !state.preview {
+            // Ghosts follow the aim every other tick, particles are sent less often.
+            let due = match state.preview {
+                PreviewMode::Ghost => tick % 2 == 0,
+                PreviewMode::Particles => tick % 5 == 0,
+                PreviewMode::Off => false,
+            };
+            if state.preview != PreviewMode::Ghost {
+                preview::clear(uuid);
+            }
+            if !due {
                 continue;
             }
-            let Some(held) = LivingRef::new(player.entity()).hand_item(&*host, Hand::Main) else { continue };
-            if held.item().id(&*host) == DEBUG_STICK {
+            let held = LivingRef::new(player.entity()).hand_item(&*host, Hand::Main).map(|h| h.item().id(&*host));
+            if state.mode == Mode::Off || held.is_none_or(|h| h == DEBUG_STICK) {
+                preview::clear(uuid);
                 continue;
             }
             let (Some(level), Some(dim), Some(name)) = (player.level(&*host), player.dimension(&*host).map(|d| d.to_string()), player.name(&*host)) else {
@@ -915,34 +954,44 @@ impl Hooks for EffortlessBuilding {
             let entity = player.entity();
             let (Some(eye), Some(view)) = (entity.eye_position(&*host), entity.view_vector(&*host)) else { continue };
             let end = [eye[0] + view[0] * REACH, eye[1] + view[1] * REACH, eye[2] + view[2] * REACH];
-            let Some(hit) = level.clip(&*host, eye, end, ClipBlock::Outline, ClipFluid::None) else { continue };
-            if hit.miss {
+            let hit = level.clip(&*host, eye, end, ClipBlock::Outline, ClipFluid::None).filter(|h| !h.miss);
+            let Some(hit) = hit else {
+                preview::clear(uuid);
                 continue;
-            }
+            };
             let target = step(hit.block, face_dir(hit.face));
-            let mut points = vec![target];
+            let mut all = vec![target];
+            let mut mark = None;
             if let Some((a, d)) = &state.first
                 && *d == dim
-                && let Some(all) = shape(state.mode, *a, target, state.hollow)
-                    .and_then(|p| expand(&p, state.array, state.mirror))
-                    .map(|v| v.into_iter().map(|(p, _)| p).collect::<Vec<_>>())
             {
-                let stride = all.len().div_ceil(PREVIEW_POINTS).max(1);
-                points = all.into_iter().step_by(stride).collect();
-                host.commands().run_command(&format!(
-                    "execute in {dim} run particle minecraft:happy_villager {} {} {} 0 0 0 0 3 force {name}",
-                    f64::from(a[0]) + 0.5,
-                    f64::from(a[1]) + 0.5,
-                    f64::from(a[2]) + 0.5
-                ));
+                mark = Some(*a);
+                if let Some(built) = shape(state.mode, *a, target, state.hollow).and_then(|p| expand(&p, state.array, state.mirror)) {
+                    all = built.into_iter().map(|(p, _)| p).collect();
+                }
             }
-            for [x, y, z] in points {
-                host.commands().run_command(&format!(
-                    "execute in {dim} run particle minecraft:end_rod {} {} {} 0 0 0 0 1 force {name}",
-                    f64::from(x) + 0.5,
-                    f64::from(y) + 0.5,
-                    f64::from(z) + 0.5
-                ));
+            match state.preview {
+                PreviewMode::Ghost => preview::set(uuid, &all, mark),
+                PreviewMode::Particles => {
+                    let stride = all.len().div_ceil(PREVIEW_POINTS).max(1);
+                    if let Some([x, y, z]) = mark {
+                        host.commands().run_command(&format!(
+                            "execute in {dim} run particle minecraft:happy_villager {} {} {} 0 0 0 0 3 force {name}",
+                            f64::from(x) + 0.5,
+                            f64::from(y) + 0.5,
+                            f64::from(z) + 0.5
+                        ));
+                    }
+                    for [x, y, z] in all.into_iter().step_by(stride) {
+                        host.commands().run_command(&format!(
+                            "execute in {dim} run particle minecraft:end_rod {} {} {} 0 0 0 0 1 force {name}",
+                            f64::from(x) + 0.5,
+                            f64::from(y) + 0.5,
+                            f64::from(z) + 0.5
+                        ));
+                    }
+                }
+                PreviewMode::Off => {}
             }
         }
     }

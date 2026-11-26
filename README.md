@@ -4,7 +4,7 @@
 (автор Requios) на [Horizon](https://playhorizon.dev) 26.3, нативный мод на Rust. Автор оригинала к нему
 не причастен. Лицензия — **LGPL-3.0-only**, как у оригинала. Весь текст в игре — на русском.
 
-> **Статус:** версия 0.3.0 компилируется с SDK Horizon, а геометрия и правила ориентации покрыты тестами,
+> **Статус:** версия 0.4.0 компилируется с SDK Horizon, а геометрия и правила ориентации покрыты тестами,
 > но **в запущенной игре мод ещё не проверялся**. Возможны шероховатости.
 
 ## Что умеет
@@ -15,7 +15,7 @@
 - **Ориентация.** Блок ставится так, как поставила бы игра (ступени смотрят на тебя, брёвна ложатся вдоль
   кликнутой грани, плиты и ступени «верх/низ» по месту клика), но направление можно задать самому:
   `/eb facing up` и поршни пойдут вверх, даже если ты смотришь вниз. То же для «верх/низ» (`/eb half`).
-- **Предпросмотр**: частицы показывают фигуру, пока ты целишься (`/eb preview`).
+- **Предпросмотр**: полупрозрачные «призраки» фигуры показываются в мире, пока ты целишься (зелёные блоки, жёлтый — точка A). `/eb preview` переключает: призраки, частицы, выкл. Работает в одиночном мире.
 - **Круговое меню («пончик»)**: зажми **Alt**, наведи мышь на сектор и отпусти (или кликни). Секторы: режимы, полый/сплошной, направление, верх/низ, зеркало, отмена.
 - **Меню-сундук**: `/eb menu` или клавиша **B**.
 - **Зеркало** (`/eb mirror <x|y|z|off>`: плоскость проходит через блок, на котором ты стоишь) и **массив** (`/eb array <число> <dx> <dy> <dz>`): постройка повторяется и отражается, а направления отражённых блоков зеркалятся.
@@ -41,8 +41,9 @@
 
 ## Чего пока нет и что стоит знать
 
-- **Предпросмотр сделан частицами**, а не призрачными блоками: настоящий «призрак» требует отрисовки через
-  внутренности игры, как у Blazematica.
+- Призраки рисуются отдельным проходом через mixin игры, поэтому мод привязан к одной сборке Horizon
+  (Nightly 2026-11-22) и показывает предпросмотр только в одиночном мире, а не на удалённом сервере.
+  Это цветные кубы, а не модели блоков.
 - Круговое меню не подсвечивает текущий режим и не показывает состояние зеркала/массива.
 - Блоки ставятся «как редактором»: без проверок вроде защиты спавна на выделенном сервере и без звука.
   Ставится только в воздух, воду, лаву и траву.
@@ -74,11 +75,9 @@ An **unofficial** port of [Effortless Building](https://github.com/Requios/effor
 Requios) to Horizon 26.3, as a native Rust mod. Not made or endorsed by the original author. **LGPL-3.0-only.**
 In-game text is Russian.
 
-**Status:** 0.3.0 compiles against Horizon's SDK and its geometry and facing rules are unit-tested, but it
+**Status:** 0.4.0 compiles against Horizon's SDK and its geometry and facing rules are unit-tested, but it
 has **not been tried in a running game yet**.
 
 Two-click build modes (line, wall, floor, cube), any block including other mods' (the block comes from the
-held item through the game), game-like orientation with overrides (`/eb facing`, `/eb half`), a particle
-preview, a chest menu (`/eb menu`, key B), keys (B menu, R mode, Y facing, U undo), debug-stick sync over
-the last build, survival cost and `/eb undo`. The preview is particles, not ghost blocks; no mirror/array
-or circles yet.
+held item through the game), game-like orientation with overrides (`/eb facing`, `/eb half`), a ghost-block preview, a chest menu (`/eb menu`, key B), keys (B menu, R mode, Y facing, U undo), debug-stick sync over
+the last build, survival cost and `/eb undo`. The preview is translucent ghost cubes drawn by a render mixin adapted from Blazematica (MIT), in single-player worlds.

@@ -1,6 +1,10 @@
-Effortless Building (unofficial Horizon port), version 0.3.0
+Effortless Building (unofficial Horizon port), version 0.4.0
 
 An unofficial, independent port for Horizon 26.3 of the build modes of Effortless Building by
 Requios. It is not made, endorsed or supported by the original author.
 Original mod: https://github.com/Requios/effortless-building-multi
 Original licence: LGPL-3.0-only (this port is under the same licence; see LICENSE and COPYING).
+
+The ghost preview's render pass (src/native/world_drawn.rs) and the layout of its scene data
+(src/preview.rs) are adapted from Blazematica's overlay (https://github.com/selfmonoraque5/blazematica),
+under the MIT licence by keksi2k, TheApple05 and selfmonoraque5; see LICENSE-Blazematica-MIT.

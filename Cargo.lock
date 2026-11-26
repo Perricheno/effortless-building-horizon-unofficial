@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "mod-effortless-building"
-version = "0.1.0"
+name = "effortless_building"
+version = "0.3.0"
