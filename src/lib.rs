@@ -9,6 +9,7 @@
 //! last build, changes the same property on all of that build's blocks of that kind.
 //!
 //! The geometry is in `shapes.rs`, the facing rules in `orient.rs`.
+mod modes;
 mod orient;
 pub mod preview;
 mod radial;
@@ -17,6 +18,7 @@ mod shapes;
 use mod_api::{self, *};
 use radial::Ring;
 use orient::{Click, Dir, Facing, Half, candidates, mirror_props, parse_state, state_string};
+use modes::{Aim, CubeFill, Fill, Kind, Options as ModeOptions, Session};
 use shapes::{Array, MAX_BLOCKS, Mirror, Mode, expand, shape};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -77,8 +79,6 @@ fn ours(host: &dyn ClientHost) -> bool {
     host.mod_screen() == Some(ID)
 }
 
-/// How far the preview aims.
-const REACH: f64 = 8.0;
 /// At most this many preview particles per refresh.
 const PREVIEW_POINTS: usize = 80;
 const DEBUG_STICK: &str = "minecraft:debug_stick";
@@ -121,7 +121,9 @@ struct State {
     sync: bool,
     mirror: Option<Mirror>,
     array: Option<Array>,
-    /// Point A of a build in progress, and the dimension it was set in.
+    /// The clicks of a build in progress (line, floor, wall, cube, single).
+    session: Session,
+    /// Point A of a build in progress in the modes not carried over yet (circle, sphere).
     first: Option<([i32; 3], String)>,
     /// The last build, for `/eb undo` and the debug-stick sync.
     last: Option<Build>,
@@ -141,11 +143,40 @@ impl Default for State {
             sync: true,
             mirror: None,
             array: None,
+            session: Session::new(Kind::Single),
             first: None,
             last: None,
             stick: None,
             window: None,
         }
+    }
+}
+
+impl State {
+    /// Drops a build in progress.
+    fn cancel(&mut self) {
+        self.first = None;
+        self.session.reset();
+    }
+
+    fn options(&self) -> ModeOptions {
+        if self.hollow {
+            ModeOptions { fill: Fill::Hollow, cube_fill: CubeFill::Hollow }
+        } else {
+            ModeOptions::default()
+        }
+    }
+}
+
+/// The carried-over mode the player is in, if it is one.
+fn kind_of(mode: Mode) -> Option<Kind> {
+    match mode {
+        Mode::Single => Some(Kind::Single),
+        Mode::Line => Some(Kind::Line),
+        Mode::Floor => Some(Kind::Floor),
+        Mode::Wall => Some(Kind::Wall),
+        Mode::Cube => Some(Kind::Cube),
+        _ => None,
     }
 }
 
@@ -169,6 +200,7 @@ struct EffortlessBuilding {
 fn mode_word(m: Mode) -> &'static str {
     match m {
         Mode::Off => "выкл",
+        Mode::Single => "обычный",
         Mode::Line => "линия",
         Mode::Wall => "стена",
         Mode::Floor => "пол",
@@ -414,6 +446,137 @@ fn sync_stick(host: &mut dyn ServerHost, player: PlayerRef, state: &State, at: [
     Some(format!("Палка отладки: {} применено к {done} блокам постройки", list.join(", ")))
 }
 
+// ------------------------------------------------------------------ clicks
+
+/// Where a first click puts the start of a build: the clicked block when it gives way
+/// (grass), else the block beside it (`BuildPipelineClient.resolveFirstClickPos`).
+fn first_click_pos(host: &dyn Host, level: LevelRef, clicked: [i32; 3], face: Dir) -> Option<[i32; 3]> {
+    Some(if replaceable(host, level, clicked) { clicked } else { step(clicked, face) })
+}
+
+/// The limits the original keeps in its server config: reach, blocks along an axis and blocks
+/// placed at once, for creative and for survival.
+fn limits(creative: bool) -> (f64, i32, usize) {
+    if creative { (200.0, 1000, 50_000) } else { (32.0, 64, 2000) }
+}
+
+/// The player's eye and look as the build modes want them.
+fn aim_of(host: &dyn Host, player: PlayerRef, reach: f64) -> Option<Aim> {
+    let entity = player.entity();
+    Some(Aim::new(entity.eye_position(host)?, entity.view_vector(host)?, reach))
+}
+
+/// A click in one of the modes carried over from the original. `target` is the block position
+/// the first click starts on (`None` for the later clicks, which need no block).
+#[allow(clippy::too_many_arguments)]
+fn new_click(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    state: &mut State,
+    item: &str,
+    target: Option<[i32; 3]>,
+    face: Dir,
+    frac_y: f64,
+    dimension: String,
+) {
+    let creative = matches!(player.game_mode(&*host), Some(GameMode::Creative));
+    let (reach, axis_limit, max_placed) = limits(creative);
+    let Some(aim) = aim_of(&*host, player, reach) else { return };
+    let first = state.session.is_first_click();
+    let clicked = if first {
+        match target {
+            Some(t) => t,
+            None => return,
+        }
+    } else {
+        player.entity().block_position(&*host).unwrap_or([0, 0, 0])
+    };
+    let build_now = state.session.on_click(clicked, &aim);
+    if !build_now {
+        let text = match (state.session.kind, state.session.clicks) {
+            (_, 1) => format!("Точка A: {} {} {}. Целься и кликни ещё раз", clicked[0], clicked[1], clicked[2]),
+            (Kind::Cube, 2) => "Основание задано. Подними или опусти взгляд для высоты и кликни".to_string(),
+            _ => "Не получилось: смотри на место перед собой, не слишком близко и не слишком далеко".to_string(),
+        };
+        say(host, player, text);
+        return;
+    }
+    let mut blocks = state.session.coordinates(&aim, &state.options(), axis_limit);
+    state.session.reset();
+    if blocks.is_empty() {
+        say(host, player, "Нечего строить: взгляд не попадает в нужную плоскость");
+        return;
+    }
+    // The nearest blocks first, and no more than a build may place at once.
+    let eye = aim.start;
+    let dist = |p: &[i32; 3]| (0..3).map(|k| (f64::from(p[k]) + 0.5 - eye[k]).powi(2)).sum::<f64>();
+    blocks.sort_by(|a, b| dist(a).partial_cmp(&dist(b)).unwrap_or(std::cmp::Ordering::Equal));
+    blocks.truncate(max_placed);
+    let Some(positions) = expand(&blocks, state.array, state.mirror) else {
+        say(host, player, format!("Слишком большая постройка: не больше {MAX_BLOCKS} блоков"));
+        return;
+    };
+    finish_build(host, player, state, item, positions, face, frac_y, dimension);
+}
+
+/// Builds `positions` with the held item, for the click that finished the shape.
+#[allow(clippy::too_many_arguments)]
+fn finish_build(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    state: &mut State,
+    item: &str,
+    positions: Vec<([i32; 3], u8)>,
+    face: Dir,
+    frac_y: f64,
+    dimension: String,
+) {
+    let Some(level) = player.level(&*host) else { return };
+    let entity = player.entity();
+    let ctx = Click {
+        face,
+        frac_y,
+        look: Dir::from_look(entity.view_vector(&*host).unwrap_or([0.0, 0.0, 1.0])),
+        look_h: entity.direction(&*host).and_then(Dir::parse).unwrap_or(Dir::North),
+    };
+    let Some((block_state, block, props)) = build_state(&*host, item, &ctx, state.facing, state.half) else {
+        say(host, player, "Этот предмет не ставится как блок");
+        return;
+    };
+    let creative = matches!(player.game_mode(&*host), Some(GameMode::Creative));
+    let in_hand: u32 = if creative {
+        u32::MAX
+    } else {
+        player
+            .inventory_slots(&*host)
+            .map(|slots| slots.iter().filter(|(_, s)| s.item().id(&*host) == item).map(|(_, s)| s.count()).sum())
+            .unwrap_or(0)
+    };
+    // A reflected block faces the mirrored way; one that can't be mirrored is placed as it is.
+    let mirror_state = state.mirror.and_then(|m| mirrored_state(&*host, &block, &props, m.axis));
+    let mut placed = Vec::new();
+    for &(pos, mirrored) in &positions {
+        if placed.len() as u32 >= in_hand {
+            break;
+        }
+        let chosen = if mirrored != 0 { mirror_state.unwrap_or(block_state) } else { block_state };
+        if replaceable(&*host, level, pos) && player.place_block(host, level, pos, chosen, true).is_ok() {
+            placed.push(pos);
+        }
+    }
+    if placed.is_empty() {
+        say(host, player, "Ничего не поставлено: места заняты или не хватает блоков");
+        return;
+    }
+    if !creative {
+        take_items(host, player, item, placed.len() as u32);
+    }
+    let n = placed.len();
+    state.last = Some(Build { dimension, block, item: item.to_string(), positions: placed });
+    let of = if n < positions.len() { format!(" из {}", positions.len()) } else { String::new() };
+    say(host, player, format!("Поставлено блоков: {n}{of}"));
+}
+
 // ------------------------------------------------------------------ menu
 
 fn menu_items(host: &dyn Host, s: &State) -> Vec<Option<ItemStack>> {
@@ -502,10 +665,12 @@ impl Hooks for EffortlessBuilding {
         }
         for (id, command, _) in KEYS {
             if host.consume_click(ID, id) {
+                eprintln!("[effortless_building] key {id} -> /{command}");
                 let _ = host.send_chat(&format!("/{command}"));
             }
         }
         if host.consume_click(ID, "radial") && !ours(&*host) {
+            eprintln!("[effortless_building] radial menu key pressed");
             radial().hold = host.is_key_down(RADIAL_KEY);
             radial().close = None;
             host.mod_screen_open(ID);
@@ -526,6 +691,7 @@ impl Hooks for EffortlessBuilding {
         if let Some(pick) = closing {
             host.mod_screen_close(ID);
             if let Some((_, _, command)) = pick.and_then(|i| SECTORS.get(i)) {
+                eprintln!("[effortless_building] radial pick -> /{command}");
                 let _ = host.send_chat(&format!("/{command}"));
             }
         }
@@ -636,6 +802,7 @@ impl Hooks for EffortlessBuilding {
         let player = *player;
         let uuid = player.uuid();
         let words: Vec<&str> = e.command.literals.iter().map(String::as_str).collect();
+        eprintln!("[effortless_building] command {words:?}");
         let mut players = self.players.lock().unwrap_or_else(|p| p.into_inner());
         let state = players.entry(uuid).or_default();
         let text = match words.as_slice() {
@@ -645,13 +812,13 @@ impl Hooks for EffortlessBuilding {
             }
             ["eb", "mode", "next"] => {
                 state.mode = next_mode(state.mode);
-                state.first = None;
+                state.cancel();
                 format!("Режим: {}", mode_word(state.mode))
             }
             ["eb", "mode", name] => match Mode::parse(name) {
                 Some(mode) => {
                     state.mode = mode;
-                    state.first = None;
+                    state.cancel();
                     format!("Режим: {}", mode_word(mode))
                 }
                 None => format!("Неизвестный режим: {name}"),
@@ -746,7 +913,7 @@ impl Hooks for EffortlessBuilding {
                 format!("Синхронизация с палкой отладки: {}", on_off(state.sync))
             }
             ["eb", "cancel"] => {
-                state.first = None;
+                state.cancel();
                 "Точка A сброшена".to_string()
             }
             ["eb", "undo"] => match state.last.take() {
@@ -769,7 +936,11 @@ impl Hooks for EffortlessBuilding {
         }
         let uuid = click.player;
         let mut players = self.players.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(state) = players.get_mut(&uuid) else { return Flow::Continue };
+        let Some(state) = players.get_mut(&uuid) else {
+            eprintln!("[effortless_building] right click ignored: no settings yet (use /eb first)");
+            return Flow::Continue;
+        };
+        eprintln!("[effortless_building] right click at {:?}, mode {}", click.pos, state.mode.name());
         let Some(player) = host.player(uuid) else { return Flow::Continue };
         let Some(stack) = click.stack else { return Flow::Continue };
         let item = stack.item().id(&*host);
@@ -790,16 +961,32 @@ impl Hooks for EffortlessBuilding {
             return Flow::Continue;
         }
         if player.entity().is_shift_key_down(&*host) == Some(true) {
-            if state.first.take().is_some() {
-                say(host, player, "Точка A сброшена");
+            if state.first.take().is_some() || !state.session.is_first_click() {
+                state.cancel();
+                say(host, player, "Постройка отменена");
             }
             return Flow::Continue;
         }
         let Some(dimension) = player.dimension(&*host).map(|d| d.to_string()) else { return Flow::Continue };
         let Some(level) = player.level(&*host) else { return Flow::Continue };
         let face = Dir::from_normal(click.hit.face);
-        let at = step(click.pos, face);
+        let frac_y = click.hit.point[1] - click.hit.point[1].floor();
         *event.cancellation_result = InteractionResult::Success;
+
+        // The modes carried over from the original: the first click is a block of the world,
+        // the rest go by the look.
+        if let Some(kind) = kind_of(state.mode) {
+            let first = state.session.kind != kind || state.session.is_first_click();
+            if state.session.kind != kind {
+                state.session = Session::new(kind);
+            }
+            let target = if first { first_click_pos(&*host, level, click.pos, face) } else { None };
+            new_click(host, player, state, &item, target, face, frac_y, dimension);
+            return Flow::Cancel;
+        }
+
+        // Circle and sphere are still my own: A is the centre, B the block aimed at.
+        let at = step(click.pos, face);
         let first = match state.first.take() {
             Some((a, d)) if d == dimension => a,
             _ => {
@@ -812,49 +999,32 @@ impl Hooks for EffortlessBuilding {
             say(host, player, format!("Слишком большая постройка: не больше {MAX_BLOCKS} блоков"));
             return Flow::Cancel;
         };
-        let entity = player.entity();
-        let ctx = Click {
-            face,
-            frac_y: click.hit.point[1] - click.hit.point[1].floor(),
-            look: Dir::from_look(entity.view_vector(&*host).unwrap_or([0.0, 0.0, 1.0])),
-            look_h: entity.direction(&*host).and_then(Dir::parse).unwrap_or(Dir::North),
-        };
-        let Some((block_state, block, props)) = build_state(&*host, &item, &ctx, state.facing, state.half) else {
-            say(host, player, "Этот предмет не ставится как блок");
-            return Flow::Cancel;
-        };
-        let creative = matches!(player.game_mode(&*host), Some(GameMode::Creative));
-        let in_hand: u32 = if creative {
-            u32::MAX
-        } else {
-            player
-                .inventory_slots(&*host)
-                .map(|slots| slots.iter().filter(|(_, s)| s.item().id(&*host) == item).map(|(_, s)| s.count()).sum())
-                .unwrap_or(0)
-        };
-        // A reflected block faces the mirrored way; one that can't be mirrored is placed as it is.
-        let mirror_state = state.mirror.and_then(|m| mirrored_state(&*host, &block, &props, m.axis));
-        let mut placed = Vec::new();
-        for &(pos, mirrored) in &positions {
-            if placed.len() as u32 >= in_hand {
-                break;
-            }
-            let chosen = if mirrored != 0 { mirror_state.unwrap_or(block_state) } else { block_state };
-            if replaceable(&*host, level, pos) && player.place_block(host, level, pos, chosen, true).is_ok() {
-                placed.push(pos);
-            }
+        finish_build(host, player, state, &item, positions, face, frac_y, dimension);
+        Flow::Cancel
+    }
+
+    /// A click in the air: the second and third clicks of a build go by the look, not a block.
+    fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
+        let HostSide::Server(host) = host else { return Flow::Continue };
+        let click = event.click;
+        if !matches!(click.side, LogicalSide::Server) || !matches!(click.hand, Hand::Main) {
+            return Flow::Continue;
         }
-        if placed.is_empty() {
-            say(host, player, "Ничего не поставлено: места заняты или не хватает блоков");
-            return Flow::Cancel;
+        let uuid = click.player;
+        let mut players = self.players.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = players.get_mut(&uuid) else { return Flow::Continue };
+        let Some(kind) = kind_of(state.mode) else { return Flow::Continue };
+        if state.session.kind != kind || state.session.is_first_click() {
+            return Flow::Continue;
         }
-        if !creative {
-            take_items(host, player, &item, placed.len() as u32);
+        let Some(player) = host.player(uuid) else { return Flow::Continue };
+        let item = click.stack.item().id(&*host);
+        if item == DEBUG_STICK || player.entity().is_shift_key_down(&*host) == Some(true) {
+            return Flow::Continue;
         }
-        let n = placed.len();
-        state.last = Some(Build { dimension, block, item, positions: placed });
-        let of = if n < positions.len() { format!(" из {}", positions.len()) } else { String::new() };
-        say(host, player, format!("Поставлено блоков: {n}{of}"));
+        let Some(dimension) = player.dimension(&*host).map(|d| d.to_string()) else { return Flow::Continue };
+        *event.cancellation_result = InteractionResult::Success;
+        new_click(host, player, state, &item, None, Dir::Up, 0.0, dimension);
         Flow::Cancel
     }
 
@@ -903,7 +1073,7 @@ impl Hooks for EffortlessBuilding {
             _ => return,
         }
         if matches!(e.slot, 10..=14 | 16 | 17) {
-            state.first = None;
+            state.cancel();
         }
         let items = menu_items(&*host, state);
         let _ = host.menu_set_items(e.uuid, e.window, items);
@@ -951,23 +1121,46 @@ impl Hooks for EffortlessBuilding {
             let (Some(level), Some(dim), Some(name)) = (player.level(&*host), player.dimension(&*host).map(|d| d.to_string()), player.name(&*host)) else {
                 continue;
             };
-            let entity = player.entity();
-            let (Some(eye), Some(view)) = (entity.eye_position(&*host), entity.view_vector(&*host)) else { continue };
-            let end = [eye[0] + view[0] * REACH, eye[1] + view[1] * REACH, eye[2] + view[2] * REACH];
-            let hit = level.clip(&*host, eye, end, ClipBlock::Outline, ClipFluid::None).filter(|h| !h.miss);
-            let Some(hit) = hit else {
-                preview::clear(uuid);
-                continue;
-            };
-            let target = step(hit.block, face_dir(hit.face));
-            let mut all = vec![target];
+            let creative = matches!(player.game_mode(&*host), Some(GameMode::Creative));
+            let (reach, axis_limit, _) = limits(creative);
+            let Some(aim) = aim_of(&*host, player, reach) else { continue };
+            let mut all: Vec<[i32; 3]>;
             let mut mark = None;
-            if let Some((a, d)) = &state.first
-                && *d == dim
-            {
-                mark = Some(*a);
-                if let Some(built) = shape(state.mode, *a, target, state.hollow).and_then(|p| expand(&p, state.array, state.mirror)) {
-                    all = built.into_iter().map(|(p, _)| p).collect();
+            if let Some(kind) = kind_of(state.mode) {
+                // The carried-over modes: after the first click the shape follows the look.
+                if state.session.kind != kind {
+                    state.session = Session::new(kind);
+                }
+                if state.session.is_first_click() {
+                    let end = [aim.start[0] + aim.look[0] * aim.reach, aim.start[1] + aim.look[1] * aim.reach, aim.start[2] + aim.look[2] * aim.reach];
+                    let hit = level.clip(&*host, aim.start, end, ClipBlock::Outline, ClipFluid::None).filter(|h| !h.miss);
+                    let Some(hit) = hit else {
+                        preview::clear(uuid);
+                        continue;
+                    };
+                    all = first_click_pos(&*host, level, hit.block, face_dir(hit.face)).map_or_else(Vec::new, |t| vec![t]);
+                } else {
+                    let blocks = state.session.coordinates(&aim, &state.options(), axis_limit);
+                    all = expand(&blocks, state.array, state.mirror).map_or(blocks, |v| v.into_iter().map(|(p, _)| p).collect());
+                    mark = state.session.first;
+                }
+            } else {
+                // Circle and sphere: A is the centre, B the block aimed at.
+                let end = [aim.start[0] + aim.look[0] * aim.reach, aim.start[1] + aim.look[1] * aim.reach, aim.start[2] + aim.look[2] * aim.reach];
+                let hit = level.clip(&*host, aim.start, end, ClipBlock::Outline, ClipFluid::None).filter(|h| !h.miss);
+                let Some(hit) = hit else {
+                    preview::clear(uuid);
+                    continue;
+                };
+                let target = step(hit.block, face_dir(hit.face));
+                all = vec![target];
+                if let Some((a, d)) = &state.first
+                    && *d == dim
+                {
+                    mark = Some(*a);
+                    if let Some(built) = shape(state.mode, *a, target, state.hollow).and_then(|p| expand(&p, state.array, state.mirror)) {
+                        all = built.into_iter().map(|(p, _)| p).collect();
+                    }
                 }
             }
             match state.preview {

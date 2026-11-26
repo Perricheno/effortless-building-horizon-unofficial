@@ -7,6 +7,8 @@ pub enum Mode {
     /// Clicks place blocks as usual.
     #[default]
     Off,
+    /// One block per click, through the mirror and the array.
+    Single,
     /// A straight line from A to B.
     Line,
     /// A vertical rectangle: runs along the horizontal axis A and B differ most on, and from A's
@@ -23,11 +25,12 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Mode; 7] = [Mode::Off, Mode::Line, Mode::Wall, Mode::Floor, Mode::Cube, Mode::Circle, Mode::Sphere];
+    pub const ALL: [Mode; 8] = [Mode::Off, Mode::Single, Mode::Line, Mode::Wall, Mode::Floor, Mode::Cube, Mode::Circle, Mode::Sphere];
 
     pub fn name(self) -> &'static str {
         match self {
             Mode::Off => "off",
+            Mode::Single => "single",
             Mode::Line => "line",
             Mode::Wall => "wall",
             Mode::Floor => "floor",
@@ -43,7 +46,7 @@ impl Mode {
 }
 
 /// The most blocks one build may place (a typo in a click shouldn't fill a chunk).
-pub const MAX_BLOCKS: usize = 8192;
+pub const MAX_BLOCKS: usize = 50_000;
 
 fn span(a: i32, b: i32) -> std::ops::RangeInclusive<i32> {
     a.min(b)..=a.max(b)
@@ -53,7 +56,7 @@ fn span(a: i32, b: i32) -> std::ops::RangeInclusive<i32> {
 /// the shape has more than [`MAX_BLOCKS`] blocks, or for [`Mode::Off`].
 pub fn shape(mode: Mode, a: [i32; 3], b: [i32; 3], hollow: bool) -> Option<Vec<[i32; 3]>> {
     let mut out = match mode {
-        Mode::Off => return None,
+        Mode::Off | Mode::Single => return None,
         Mode::Line => line(a, b),
         Mode::Floor => {
             let mut v = Vec::new();
@@ -260,7 +263,7 @@ mod tests {
 
     #[test]
     fn too_big_and_off_give_nothing() {
-        assert!(shape(Mode::Floor, [0, 0, 0], [200, 0, 200], false).is_none());
+        assert!(shape(Mode::Floor, [0, 0, 0], [300, 0, 300], false).is_none());
         assert!(shape(Mode::Off, [0, 0, 0], [1, 1, 1], false).is_none());
         assert!(shape(Mode::Cube, [0, 0, 0], [100_000, 100_000, 100_000], true).is_none());
     }

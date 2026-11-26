@@ -4,13 +4,17 @@
 (автор Requios) на [Horizon](https://playhorizon.dev) 26.3, нативный мод на Rust. Автор оригинала к нему
 не причастен. Лицензия — **LGPL-3.0-only**, как у оригинала. Весь текст в игре — на русском.
 
-> **Статус:** версия 0.4.0 компилируется с SDK Horizon, а геометрия и правила ориентации покрыты тестами,
+> **Статус:** версия 0.5.0 компилируется с SDK Horizon, а геометрия и правила ориентации покрыты тестами,
 > но **в запущенной игре мод ещё не проверялся**. Возможны шероховатости.
 
 ## Что умеет
 
-- **Режимы** двумя кликами: линия, стена, пол, куб, круг и шар (сплошные или полые). Правый клик блоком в руке:
-  первый ставит точку A, второй строит фигуру до B (у круга и шара A — центр, B — край). Не больше 8192 блоков за раз. Шифт сбрасывает точку.
+- **Режимы перенесены по исходникам оригинала** (Java, `buildmode/`), правило в правило: **линия, пол, стена
+  (два клика), куб (три клика: основание, потом высота), обычный** (по блоку за клик, с зеркалом и массивом).
+  Первый клик — по блоку мира. Остальные точки находятся **пересечением твоего взгляда с плоскостью**
+  через прежнюю точку, как у оригинала, поэтому кликать по блоку не нужно, можно строить «в воздухе».
+  Дальность: 32 блока в выживании, 200 в креативе; не больше 64 (1000) блоков по оси и 2000 (50000) за раз.
+  Шифт отменяет постройку. **Круг и шар пока мои** (A — центр, B — блок под прицелом), не перенесены.
 - **Любые блоки, в том числе из модов**: мод берёт блок из предмета в руке через игру, а не по имени.
 - **Ориентация.** Блок ставится так, как поставила бы игра (ступени смотрят на тебя, брёвна ложатся вдоль
   кликнутой грани, плиты и ступени «верх/низ» по месту клика), но направление можно задать самому:
@@ -41,6 +45,8 @@
 
 ## Чего пока нет и что стоит знать
 
+- **Не перенесены** режимы оригинала: цилиндр, конус, купол, пирамида, диагональные линия и стена, наклонный пол,
+  а также режим замены блоков, рандомайзер и радиальное зеркало. Это следующие этапы.
 - Призраки рисуются отдельным проходом через mixin игры, поэтому мод привязан к одной сборке Horizon
   (Nightly 2026-11-22) и показывает предпросмотр только в одиночном мире, а не на удалённом сервере.
   Это цветные кубы, а не модели блоков.
@@ -75,9 +81,9 @@ An **unofficial** port of [Effortless Building](https://github.com/Requios/effor
 Requios) to Horizon 26.3, as a native Rust mod. Not made or endorsed by the original author. **LGPL-3.0-only.**
 In-game text is Russian.
 
-**Status:** 0.4.0 compiles against Horizon's SDK and its geometry and facing rules are unit-tested, but it
+**Status:** 0.5.0 compiles against Horizon's SDK and its geometry and facing rules are unit-tested, but it
 has **not been tried in a running game yet**.
 
-Two-click build modes (line, wall, floor, cube), any block including other mods' (the block comes from the
+Line, floor, wall, cube and single modes carried over from the original's Java rule for rule (the first click is a block, the later points are where your look meets a plane through the earlier ones; circle and sphere are still my own), any block including other mods' (the block comes from the
 held item through the game), game-like orientation with overrides (`/eb facing`, `/eb half`), a ghost-block preview, a chest menu (`/eb menu`, key B), keys (B menu, R mode, Y facing, U undo), debug-stick sync over
 the last build, survival cost and `/eb undo`. The preview is translucent ghost cubes drawn by a render mixin adapted from Blazematica (MIT), in single-player worlds.
