@@ -30,7 +30,7 @@ const KEYS: [(&str, &str, &str); 4] = [
 ];
 /// The radial menu: its key, and its sectors (icon, label, the command a pick sends).
 const RADIAL_KEY: &str = "key.keyboard.left.alt";
-const SECTORS: [(&str, &str, &str); 12] = [
+const SECTORS: [(&str, &str, &str); 8] = [
     ("barrier", "Выкл", "eb mode off"),
     ("blaze_rod", "Линия", "eb mode line"),
     ("bricks", "Стена", "eb mode wall"),
@@ -39,10 +39,15 @@ const SECTORS: [(&str, &str, &str); 12] = [
     ("clock", "Круг", "eb mode circle"),
     ("snowball", "Шар", "eb mode sphere"),
     ("glass", "Полый / сплошной", "eb shell"),
+];
+/// The buttons beside the ring (icon, label, command); they act and leave the menu open.
+const PANEL: [(&str, &str, &str); 6] = [
+    ("debug_stick", "Все настройки (меню)", "eb menu"),
+    ("tnt", "Отменить постройку", "eb undo"),
+    ("spyglass", "Предпросмотр", "eb preview"),
     ("compass", "Направление", "eb facing next"),
     ("oak_stairs", "Верх / низ", "eb half next"),
     ("glass_pane", "Зеркало", "eb mirror next"),
-    ("tnt", "Отменить", "eb undo"),
 ];
 
 /// What the radial menu's screen shares between the render, the mouse and the tick.
@@ -51,11 +56,17 @@ struct Radial {
     /// Alt was down when it opened: letting go picks the sector under the mouse.
     hold: bool,
     hover: Option<usize>,
+    /// The panel button under the mouse.
+    hover_panel: Option<usize>,
+    /// Where the panel's buttons were drawn last frame.
+    panel: Vec<[f32; 4]>,
     /// The screen is to close now, with this pick (if any).
     close: Option<Option<usize>>,
+    /// Commands the panel asked for.
+    send: Vec<&'static str>,
 }
 
-static RADIAL: Mutex<Radial> = Mutex::new(Radial { hold: false, hover: None, close: None });
+static RADIAL: Mutex<Radial> = Mutex::new(Radial { hold: false, hover: None, hover_panel: None, panel: Vec::new(), close: None, send: Vec::new() });
 
 fn radial() -> std::sync::MutexGuard<'static, Radial> {
     RADIAL.lock().unwrap_or_else(|p| p.into_inner())
@@ -478,6 +489,10 @@ impl Hooks for EffortlessBuilding {
                 radial().close = Some(hover);
             }
         }
+        let queued: Vec<&'static str> = std::mem::take(&mut radial().send);
+        for command in queued {
+            let _ = host.send_chat(&format!("/{command}"));
+        }
         let closing = radial().close.take();
         if let Some(pick) = closing {
             host.mod_screen_close(ID);
@@ -494,23 +509,47 @@ impl Hooks for EffortlessBuilding {
         }
         let mouse = event.screen.mouse;
         let size = event.draw.size();
-        let ring = Ring { center: [size[0] / 2.0, size[1] / 2.0], inner: 30.0, outer: 90.0, count: SECTORS.len() };
-        let hover = ring.hovered(mouse);
-        radial().hover = hover;
+        let center = [size[0] / 2.0, size[1] / 2.0];
+        let ring = Ring { center, inner: 38.0, outer: 104.0, count: SECTORS.len() };
+        // The buttons beside the ring: two columns of three.
+        let cell = 30.0;
+        let panel: Vec<[f32; 4]> = (0..PANEL.len())
+            .map(|i| [center[0] - 104.0 - 24.0 - 2.0 * cell + (i % 2) as f32 * (cell + 4.0), center[1] - 1.5 * cell + (i / 2) as f32 * (cell + 4.0), cell, cell])
+            .collect();
+        let hover_panel = panel.iter().position(|r| mouse[0] >= r[0] && mouse[0] < r[0] + r[2] && mouse[1] >= r[1] && mouse[1] < r[1] + r[3]);
+        let hover = if hover_panel.is_some() { None } else { ring.hovered(mouse) };
+        {
+            let mut r = radial();
+            r.hover = hover;
+            r.hover_panel = hover_panel;
+            r.panel = panel.clone();
+        }
         let draw = &mut *event.draw;
         for (i, (item, _, _)) in SECTORS.iter().enumerate() {
-            let color = if hover == Some(i) { 0xD0FFB020 } else { 0xA0181818 };
-            for quad in ring.quads(i, 6, 0.05) {
+            let color = if hover == Some(i) { 0xF04A8DF0 } else { 0xC0303848 };
+            for quad in ring.quads(i, 8, 0.045) {
                 draw.quad(quad, color);
             }
             if let Some(key) = Identifier::parse(&format!("minecraft:{item}")).ok().and_then(|id| host.item_key(&id)) {
                 let at = ring.middle(i);
-                draw.item(key, [at[0] - 12.0, at[1] - 12.0], 1.5);
+                draw.item(key, [at[0] - 14.0, at[1] - 14.0], 28.0);
             }
         }
-        let label = hover.and_then(|i| SECTORS.get(i)).map_or("Effortless Building", |(_, name, _)| *name);
+        for (i, (item, _, _)) in PANEL.iter().enumerate() {
+            let r = panel[i];
+            let color = if hover_panel == Some(i) { 0xF04A8DF0 } else { 0xC0303848 };
+            draw.fill(r, color);
+            if let Some(key) = Identifier::parse(&format!("minecraft:{item}")).ok().and_then(|id| host.item_key(&id)) {
+                draw.item(key, [r[0] + 5.0, r[1] + 5.0], 20.0);
+            }
+        }
+        let label = hover
+            .and_then(|i| SECTORS.get(i))
+            .map(|(_, name, _)| *name)
+            .or_else(|| hover_panel.and_then(|i| PANEL.get(i)).map(|(_, name, _)| *name))
+            .unwrap_or("Effortless Building");
         let width = draw.text_width(label);
-        draw.text(label, [ring.center[0] - width / 2.0, ring.center[1] - 4.0], 0xFFFFFFFF, true);
+        draw.text(label, [center[0] - width / 2.0, center[1] - 4.0], 0xFFFFFFFF, true);
     }
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
@@ -519,7 +558,17 @@ impl Hooks for EffortlessBuilding {
         }
         let mut r = radial();
         if event.button == 0 {
-            r.close = Some(r.hover);
+            if let Some(i) = r.hover_panel {
+                if let Some((_, _, command)) = PANEL.get(i) {
+                    r.send.push(command);
+                    // The chest menu opens over this screen: leave it.
+                    if *command == "eb menu" {
+                        r.close = Some(None);
+                    }
+                }
+            } else {
+                r.close = Some(r.hover);
+            }
         }
         Flow::Cancel
     }
