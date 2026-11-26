@@ -1,61 +1,80 @@
-# Effortless Building (unofficial Horizon port)
+# Effortless Building (неофициальный порт для Horizon)
 
-An **unofficial** port of [Effortless Building](https://github.com/Requios/effortless-building-multi)
-(by Requios) to [Horizon](https://playhorizon.dev) 26.3, as a native Rust mod. It is not made,
-endorsed or supported by the original author. Licence: **LGPL-3.0-only**, as the original.
+**Неофициальный** порт [Effortless Building](https://github.com/Requios/effortless-building-multi)
+(автор Requios) на [Horizon](https://playhorizon.dev) 26.3, нативный мод на Rust. Автор оригинала к нему
+не причастен. Лицензия — **LGPL-3.0-only**, как у оригинала. Весь текст в игре — на русском.
 
-**Status:** version 0.1.0 compiles against Horizon's SDK and its geometry is unit-tested, but it has not been tried in a running game yet. Expect rough edges.
+> **Статус:** версия 0.2.0 компилируется с SDK Horizon, а геометрия и правила ориентации покрыты тестами,
+> но **в запущенной игре мод ещё не проверялся**. Возможны шероховатости.
 
-This is a first slice, not the whole mod. What it does:
+## Что умеет
 
-- **Build modes** with two clicks: `line`, `wall`, `floor`, `cube` (filled or hollow).
-- Right-click two blocks with a block in hand: the first sets point **A**, the second builds from A to B.
-- **Survival** pays for the blocks from your inventory (you can't build more than you carry); creative is free.
-- **Undo** the last build with `/eb undo`. **Sneak** cancels a pending point and lets the click act as usual.
-- At most 8192 blocks per build.
+- **Режимы** двумя кликами: линия, стена, пол, куб (сплошной или полый). Правый клик блоком в руке:
+  первый ставит точку A, второй строит фигуру до B. Не больше 8192 блоков за раз. Шифт сбрасывает точку.
+- **Любые блоки, в том числе из модов**: мод берёт блок из предмета в руке через игру, а не по имени.
+- **Ориентация.** Блок ставится так, как поставила бы игра (ступени смотрят на тебя, брёвна ложатся вдоль
+  кликнутой грани, плиты и ступени «верх/низ» по месту клика), но направление можно задать самому:
+  `/eb facing up` и поршни пойдут вверх, даже если ты смотришь вниз. То же для «верх/низ» (`/eb half`).
+- **Предпросмотр**: частицы показывают фигуру, пока ты целишься (`/eb preview`).
+- **Меню**: `/eb menu` или клавиша **B** (окно-сундук с настройками).
+- **Клавиши** (меняются в настройках управления): **B** меню, **R** следующий режим,
+  **Y** следующее направление, **U** отмена.
+- **Палка отладки.** Применённая к блоку последней постройки, она меняет то же свойство у всех блоков
+  этого вида в постройке (`/eb sync` включает и выключает).
+- **Выживание** списывает блоки из инвентаря (больше, чем есть, не построишь). Креатив бесплатно.
+- **Отмена** последней постройки: `/eb undo` (в выживании предметы возвращаются).
 
-| Command | What it does |
+| Команда | Что делает |
 | --- | --- |
-| `/eb` | Shows the mode and the commands |
-| `/eb mode <line\|wall\|floor\|cube\|off>` | Picks the build mode (`off` = normal placing) |
-| `/eb hollow` / `/eb fill` | Hollow or filled cubes |
-| `/eb undo` | Takes the last build back (items returned in survival) |
-| `/eb cancel` | Clears point A |
+| `/eb` | Показывает настройки и команды |
+| `/eb menu` | Открывает меню |
+| `/eb mode <line\|wall\|floor\|cube\|off\|next>` | Режим (`off` — блоки ставятся как обычно) |
+| `/eb facing <auto\|up\|down\|north\|south\|east\|west\|next>` | Направление блоков |
+| `/eb half <auto\|bottom\|top\|next>` | Верх или низ у ступеней, плит, люков |
+| `/eb hollow`, `/eb fill` | Куб полый или сплошной |
+| `/eb preview`, `/eb sync` | Предпросмотр и синхронизация с палкой отладки |
+| `/eb undo`, `/eb cancel` | Отмена постройки, сброс точки A |
 
-Blocks go in with `setblock … keep`, so the held item's id is the block's id (items whose id differs
-from their block's can't be built) and occupied spots are skipped. Placed blocks have the default
-state: no stair or slab orientation yet.
+## Чего пока нет и что стоит знать
 
-**Not there yet:** mirror and array, circles and spheres, build preview, replace/break modes,
-the in-game menu and key bindings, other mods' blocks that need a state.
+- **Предпросмотр сделан частицами**, а не призрачными блоками: настоящий «призрак» требует отрисовки через
+  внутренности игры, как у Blazematica.
+- Нет зеркала, массива, окружностей и сфер.
+- Блоки ставятся «как редактором»: без проверок вроде защиты спавна на выделенном сервере и без звука.
+  Ставится только в воздух, воду, лаву и траву.
+- Блок, у которого предмет не ставит блок (например, ведро), не строится. Двери, кровати и подобные
+  блоки из двух частей достраиваются игрой, но не проверялись.
+- Если игра по какой-то причине не принимает выбранное направление для блока, берётся запасное (как у игры).
 
-## Install
+## Установка
 
-Horizon runs native mods built by its launcher:
+Horizon запускает нативные моды, которые собирает лаунчер:
 
-1. Put this folder next to your other native mods as `effortless_building.hmod` (a zip of this
-   folder's files: `Cargo.toml`, `Cargo.lock`, `horizon-mod.toml`, `LICENSE`, `NOTICE`, `src/`)
-   in your instance's `horizon-native-mods/`, and turn it on in the launcher.
-2. Build all of the instance's native mods: `horizon-launcher native-build --instance <name> --trust-native-code`
-   (give no folder, so the build keeps every mod of the instance).
+1. Положи `effortless_building.hmod` (zip с файлами этой папки, есть в релизах) в `horizon-native-mods/`
+   нужного экземпляра и включи мод в лаунчере.
+2. Собери все нативные моды экземпляра: `horizon-launcher native-build --instance <имя> --trust-native-code`
+   (без папки, чтобы остальные моды не потерялись).
 
-Native mods are not sandboxed: they run with your rights. Read the code first.
+Нативные моды не изолированы: они работают с твоими правами. Прочитай код, прежде чем запускать.
 
-## Development
+## Разработка
 
-The geometry in `src/shapes.rs` needs no SDK: `rustc --edition 2024 --test src/shapes.rs -o /tmp/t && /tmp/t`.
+`src/shapes.rs` и `src/orient.rs` не зависят от SDK:
+`rustc --edition 2024 --test src/shapes.rs -o /tmp/t && /tmp/t` (то же для `orient.rs`).
 
 ---
 
-## По-русски
+## English
 
-**Неофициальный** порт [Effortless Building](https://github.com/Requios/effortless-building-multi)
-(автор Requios) на Horizon 26.3. Автор оригинала к нему не причастен. Лицензия — LGPL-3.0-only, как у оригинала.
+An **unofficial** port of [Effortless Building](https://github.com/Requios/effortless-building-multi) (by
+Requios) to Horizon 26.3, as a native Rust mod. Not made or endorsed by the original author. **LGPL-3.0-only.**
+In-game text is Russian.
 
-**Статус:** версия 0.1.0 компилируется с SDK Horizon, геометрия покрыта тестами, но в запущенной игре ещё не проверялась.
+**Status:** 0.2.0 compiles against Horizon's SDK and its geometry and facing rules are unit-tested, but it
+has **not been tried in a running game yet**.
 
-Это первая часть, а не весь мод: режимы строительства двумя кликами (`line` — линия, `wall` — стена,
-`floor` — пол, `cube` — куб, залитый или полый), оплата блоков из инвентаря в выживании, отмена
-`/eb undo`. Команды: `/eb mode <line|wall|floor|cube|off>`, `/eb hollow`, `/eb fill`, `/eb undo`,
-`/eb cancel`. Первый клик правой кнопкой блоком в руке ставит точку A, второй строит фигуру до B;
-шифт отменяет точку. Пока нет: зеркала, массива, окружностей, предпросмотра, меню и клавиш.
+Two-click build modes (line, wall, floor, cube), any block including other mods' (the block comes from the
+held item through the game), game-like orientation with overrides (`/eb facing`, `/eb half`), a particle
+preview, a chest menu (`/eb menu`, key B), keys (B menu, R mode, Y facing, U undo), debug-stick sync over
+the last build, survival cost and `/eb undo`. The preview is particles, not ghost blocks; no mirror/array
+or circles yet.

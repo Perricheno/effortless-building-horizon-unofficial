@@ -1,40 +1,142 @@
 //! Effortless Building (unofficial Horizon port).
 //!
-//! Pick a build mode with `/eb mode <line|wall|floor|cube|off>`, then right-click two blocks with
-//! a block in hand: the first click sets point A, the second builds the shape from A to B in the
-//! held block. Sneaking cancels a pending point and lets the click act as usual. Survival players
-//! pay for what is placed from their inventory; `/eb undo` takes the last build back.
+//! `/eb mode <line|wall|floor|cube|off>` picks a build mode; two right clicks with a block in hand
+//! build the shape between the clicked spots. The block comes out as the game would place it
+//! (stairs face you, logs lie along the clicked face), unless you choose a direction (`/eb facing`)
+//! or a half (`/eb half`); any block works, other mods' included, as long as its item says which
+//! block it places. Survival pays from the inventory. Particles preview the shape while you
+//! aim, a chest menu (`/eb menu`) holds the settings, and the debug stick, used on a block of the
+//! last build, changes the same property on all of that build's blocks of that kind.
 //!
-//! Blocks go in with `setblock <pos> <item> keep`, so the held item's id is the block's id and
-//! occupied spots are left alone. The geometry is in `shapes.rs`.
+//! The geometry is in `shapes.rs`, the facing rules in `orient.rs`.
+mod orient;
 mod shapes;
 
 use mod_api::{self, *};
+use orient::{Click, Dir, Facing, Half, candidates, parse_state, state_string};
 use shapes::{MAX_BLOCKS, Mode, shape};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+const ID: &str = "effortless_building";
+/// Key mappings: (id, command it sends, default key).
+const KEYS: [(&str, &str, &str); 4] = [
+    ("open_menu", "eb menu", "key.keyboard.b"),
+    ("next_mode", "eb mode next", "key.keyboard.r"),
+    ("next_facing", "eb facing next", "key.keyboard.y"),
+    ("undo", "eb undo", "key.keyboard.u"),
+];
+/// How far the preview aims.
+const REACH: f64 = 8.0;
+/// At most this many preview particles per refresh.
+const PREVIEW_POINTS: usize = 80;
+const DEBUG_STICK: &str = "minecraft:debug_stick";
+
 /// One player's settings and what they are in the middle of.
-#[derive(Default)]
 struct State {
     mode: Mode,
     hollow: bool,
+    facing: Facing,
+    half: Half,
+    preview: bool,
+    sync: bool,
     /// Point A of a build in progress, and the dimension it was set in.
     first: Option<([i32; 3], String)>,
-    /// The last build, for `/eb undo`.
-    last: Option<Undo>,
+    /// The last build, for `/eb undo` and the debug-stick sync.
+    last: Option<Build>,
+    /// A debug stick used on this block, with its state string before.
+    stick: Option<([i32; 3], String)>,
+    window: Option<i32>,
 }
 
-struct Undo {
+impl Default for State {
+    fn default() -> Self {
+        State {
+            mode: Mode::Off,
+            hollow: false,
+            facing: None,
+            half: Half::Auto,
+            preview: true,
+            sync: true,
+            first: None,
+            last: None,
+            stick: None,
+            window: None,
+        }
+    }
+}
+
+struct Build {
     dimension: String,
+    /// The block's name, `minecraft:piston`.
     block: String,
+    /// The item that paid for it.
+    item: String,
     positions: Vec<[i32; 3]>,
 }
 
 #[derive(Default)]
 struct EffortlessBuilding {
     players: Mutex<HashMap<u128, State>>,
+    tick: Mutex<u64>,
 }
+
+// ------------------------------------------------------------------ words
+
+fn mode_word(m: Mode) -> &'static str {
+    match m {
+        Mode::Off => "выкл",
+        Mode::Line => "линия",
+        Mode::Wall => "стена",
+        Mode::Floor => "пол",
+        Mode::Cube => "куб",
+    }
+}
+
+fn dir_word(d: Dir) -> &'static str {
+    match d {
+        Dir::Up => "вверх",
+        Dir::Down => "вниз",
+        Dir::North => "север",
+        Dir::South => "юг",
+        Dir::East => "восток",
+        Dir::West => "запад",
+    }
+}
+
+fn facing_word(f: Facing) -> &'static str {
+    f.map_or("авто", dir_word)
+}
+
+fn half_word(h: Half) -> &'static str {
+    match h {
+        Half::Auto => "авто",
+        Half::Bottom => "низ",
+        Half::Top => "верх",
+    }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b { "вкл" } else { "выкл" }
+}
+
+fn describe(s: &State) -> String {
+    format!(
+        "Режим: {} | куб: {} | направление: {} | верх/низ: {} | предпросмотр: {} | синхр. с палкой отладки: {}",
+        mode_word(s.mode),
+        if s.hollow { "полый" } else { "сплошной" },
+        facing_word(s.facing),
+        half_word(s.half),
+        on_off(s.preview),
+        on_off(s.sync),
+    )
+}
+
+const HELP: &str = "/eb menu, /eb mode <line|wall|floor|cube|off|next>, /eb facing <auto|up|down|north|south|east|west|next>, \
+/eb half <auto|bottom|top|next>, /eb hollow, /eb fill, /eb preview, /eb sync, /eb undo, /eb cancel. \
+Два клика правой кнопкой блоком в руке строят фигуру.";
+
+// ------------------------------------------------------------------ helpers
 
 fn say(host: &mut dyn ServerHost, player: PlayerRef, text: impl Into<String>) {
     let _ = player.action_bar(host, Text::literal(text));
@@ -44,24 +146,90 @@ fn reply(host: &mut dyn ServerHost, text: impl Into<String>) {
     let _ = host.commands().feedback(Text::literal(text));
 }
 
-fn describe(state: &State) -> String {
-    let fill = if state.mode == Mode::Cube { if state.hollow { ", hollow" } else { ", filled" } } else { "" };
-    format!("Effortless Building: mode {}{}", state.mode.name(), fill)
+fn icon(host: &dyn Host, id: &str, name: &str, lore: &[String]) -> Option<ItemStack> {
+    let key = host.item_key(&Identifier::parse(id).ok()?)?;
+    let mut stack = ItemStack::new(key, 1)?;
+    let lines: Vec<Text> = lore.iter().map(|l| Text::literal(l.clone())).collect();
+    stack.set_display(host, Some(&Text::literal(name)), &lines).ok()?;
+    Some(stack)
 }
 
-/// Builds `positions` with `block`, up to `allowed` blocks, and gives back the spots it filled.
-fn place(host: &mut dyn ServerHost, dimension: &str, block: &str, positions: &[[i32; 3]], allowed: u32) -> Vec<[i32; 3]> {
-    let mut placed = Vec::new();
-    for &[x, y, z] in positions {
-        if placed.len() as u32 >= allowed {
-            break;
-        }
-        let command = format!("execute in {dimension} run setblock {x} {y} {z} {block} keep");
-        if host.commands().run_command(&command) {
-            placed.push([x, y, z]);
+fn nearest(current: Facing) -> Facing {
+    let order = [None, Some(Dir::Up), Some(Dir::Down), Some(Dir::North), Some(Dir::South), Some(Dir::East), Some(Dir::West)];
+    let at = order.iter().position(|d| *d == current).unwrap_or(0);
+    order[(at + 1) % order.len()]
+}
+
+fn next_mode(m: Mode) -> Mode {
+    let at = Mode::ALL.iter().position(|x| *x == m).unwrap_or(0);
+    Mode::ALL[(at + 1) % Mode::ALL.len()]
+}
+
+fn face_dir(face: BlockFace) -> Dir {
+    match face {
+        BlockFace::Down => Dir::Down,
+        BlockFace::Up => Dir::Up,
+        BlockFace::North => Dir::North,
+        BlockFace::South => Dir::South,
+        BlockFace::West => Dir::West,
+        _ => Dir::East,
+    }
+}
+
+fn step(pos: [i32; 3], d: Dir) -> [i32; 3] {
+    let n = match d {
+        Dir::Down => [0, -1, 0],
+        Dir::Up => [0, 1, 0],
+        Dir::North => [0, 0, -1],
+        Dir::South => [0, 0, 1],
+        Dir::West => [-1, 0, 0],
+        Dir::East => [1, 0, 0],
+    };
+    [pos[0] + n[0], pos[1] + n[1], pos[2] + n[2]]
+}
+
+/// Whether a block can be built over: air, fluids and plants that give way.
+fn replaceable(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> bool {
+    let Some(key) = level.block(host, pos) else { return false };
+    matches!(
+        key.id(host).as_str(),
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:water"
+            | "minecraft:lava"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:snow"
+    )
+}
+
+/// The state a held item places, set by the click and the player's choices: the default state
+/// of the item's block, each property the rules decide given the first value the block accepts.
+/// Also the block's name, and the item's.
+fn build_state(host: &dyn Host, item: &str, click: &Click, facing: Facing, half: Half) -> Option<(BlockState, String)> {
+    let key = host.item_key(&Identifier::parse(item).ok()?)?;
+    let block = host.item_block(key)?;
+    let default = host.block_state_default(block)?;
+    let (name, mut props) = parse_state(&host.block_state_string(default)?);
+    for i in 0..props.len() {
+        let Some(values) = candidates(&name, &props[i].0, click, facing, half) else { continue };
+        for value in values {
+            let mut tried = props.clone();
+            tried[i].1 = value.clone();
+            let Some(state) = host.block_state_id(&state_string(&name, &tried)) else { continue };
+            // A host that bends an unknown value to a known one would pass the test above.
+            let back = host.block_state_string(state).map(|s| parse_state(&s).1).unwrap_or_default();
+            if back.iter().any(|(k, v)| *k == tried[i].0 && *v == value) {
+                props = tried;
+                break;
+            }
         }
     }
-    placed
+    let state = host.block_state_id(&state_string(&name, &props))?;
+    Some((state, name))
 }
 
 /// Takes `count` of `item` out of the player's inventory.
@@ -88,14 +256,152 @@ fn take_items(host: &mut dyn ServerHost, player: PlayerRef, item: &str, count: u
     }
 }
 
+/// Breaks what `build` placed (only blocks still of that kind) and gives the items back.
+fn undo_build(host: &mut dyn ServerHost, player: PlayerRef, build: Build) -> String {
+    let Some(level) = player.level(&*host) else { return "Отмена здесь недоступна".to_string() };
+    let Some(name) = player.name(&*host) else { return "Отмена здесь недоступна".to_string() };
+    let mut removed = 0u32;
+    for [x, y, z] in build.positions {
+        let still = level.block(&*host, [x, y, z]).map(|k| k.id(&*host)).is_some_and(|id| id == build.block);
+        if still && host.commands().run_command(&format!("execute in {} run setblock {x} {y} {z} minecraft:air", build.dimension)) {
+            removed += 1;
+        }
+    }
+    if removed > 0 && !matches!(player.game_mode(&*host), Some(GameMode::Creative)) {
+        host.commands().run_command(&format!("give {name} {} {removed}", build.item));
+    }
+    format!("Убрано блоков: {removed}")
+}
+
+/// Copies the properties the debug stick changed on `at` to every block of the last build.
+fn sync_stick(host: &mut dyn ServerHost, player: PlayerRef, state: &State, at: [i32; 3], before: &str) -> Option<String> {
+    let level = player.level(&*host)?;
+    let build = state.last.as_ref()?;
+    let now = host.block_state_string(level.block_state(&*host, at)?)?;
+    if now == before {
+        return None;
+    }
+    let (name, was) = parse_state(before);
+    let (now_name, is) = parse_state(&now);
+    if name != now_name || name != build.block {
+        return None;
+    }
+    let changed: Vec<(String, String)> = is.iter().filter(|p| !was.contains(p)).cloned().collect();
+    let mut done = 0u32;
+    for &pos in &build.positions {
+        if pos == at {
+            continue;
+        }
+        let Some(current) = level.block_state(&*host, pos).and_then(|s| host.block_state_string(s)) else { continue };
+        let (n, mut props) = parse_state(&current);
+        if n != name {
+            continue;
+        }
+        for (k, v) in &changed {
+            if let Some(p) = props.iter_mut().find(|(pk, _)| pk == k) {
+                p.1 = v.clone();
+            }
+        }
+        let Some(target) = host.block_state_id(&state_string(&n, &props)) else { continue };
+        if player.place_block(host, level, pos, target, true).is_ok() {
+            done += 1;
+        }
+    }
+    let list: Vec<String> = changed.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    Some(format!("Палка отладки: {} применено к {done} блокам постройки", list.join(", ")))
+}
+
+// ------------------------------------------------------------------ menu
+
+fn menu_items(host: &dyn Host, s: &State) -> Vec<Option<ItemStack>> {
+    let mut items: Vec<Option<ItemStack>> = vec![None; 27];
+    let mark = |on: bool| if on { vec!["✔ выбрано".to_string()] } else { Vec::new() };
+    let modes = [
+        (10, Mode::Off, "barrier", "Выкл: блоки ставятся как обычно"),
+        (11, Mode::Line, "blaze_rod", "Линия"),
+        (12, Mode::Wall, "bricks", "Стена"),
+        (13, Mode::Floor, "smooth_stone_slab", "Пол"),
+        (14, Mode::Cube, "stone", "Куб"),
+    ];
+    for (slot, mode, id, name) in modes {
+        items[slot] = icon(host, &format!("minecraft:{id}"), name, &mark(s.mode == mode));
+    }
+    items[15] = icon(
+        host,
+        if s.hollow { "minecraft:glass" } else { "minecraft:cobblestone" },
+        &format!("Куб: {}", if s.hollow { "полый" } else { "сплошной" }),
+        &["Клик: переключить".to_string()],
+    );
+    items[19] = icon(
+        host,
+        "minecraft:compass",
+        &format!("Направление: {}", facing_word(s.facing)),
+        &["Клик: следующее. Поршни, наблюдатели, колонны".to_string(), "и ступени повернутся так, как выбрано.".to_string()],
+    );
+    items[20] = icon(
+        host,
+        "minecraft:oak_stairs",
+        &format!("Верх/низ: {}", half_word(s.half)),
+        &["Клик: следующее. Ступени, плиты, люки".to_string()],
+    );
+    items[21] = icon(host, "minecraft:spyglass", &format!("Предпросмотр: {}", on_off(s.preview)), &["Клик: переключить".to_string()]);
+    items[22] = icon(
+        host,
+        "minecraft:debug_stick",
+        &format!("Синхронизация с палкой отладки: {}", on_off(s.sync)),
+        &["Палка, применённая к блоку последней".to_string(), "постройки, меняет все такие блоки.".to_string()],
+    );
+    items[23] = icon(host, "minecraft:tnt", "Отменить последнюю постройку", &[]);
+    items[26] = icon(host, "minecraft:arrow", "Закрыть", &[]);
+    items
+}
+
+fn open_menu(host: &mut dyn ServerHost, uuid: u128, s: &mut State) {
+    let items = menu_items(&*host, s);
+    if let Ok(Some(window)) = host.open_menu(uuid, 3, Text::literal("Effortless Building"), items, MenuReplace::CloseFirst) {
+        s.window = Some(window);
+    }
+}
+
+// ------------------------------------------------------------------ hooks
+
 #[mod_api::horizon_mod]
 impl Hooks for EffortlessBuilding {
+    // ---- client: the keys
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        for (id, _, key) in KEYS {
+            let mut k = KeyRegistration::new(id, key);
+            k.label = format!("{ID}.key.{id}");
+            r.register_key_mapping(k);
+        }
+    }
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
+        if !host.playing() {
+            return;
+        }
+        for (id, command, _) in KEYS {
+            if host.consume_click(ID, id) {
+                let _ = host.send_chat(&format!("/{command}"));
+            }
+        }
+    }
+
+    // ---- server: commands
     fn register_commands(&self, _: &mut dyn ServerHost, e: &mut RegisterCommandsEvent<'_>) {
-        for c in [
-            "eb", "eb mode off", "eb mode line", "eb mode wall", "eb mode floor", "eb mode cube", "eb hollow", "eb fill",
-            "eb undo", "eb cancel",
-        ] {
-            e.commands.push(Command::new(c));
+        let mut all: Vec<String> = ["eb", "eb menu", "eb hollow", "eb fill", "eb preview", "eb sync", "eb undo", "eb cancel"]
+            .map(String::from)
+            .to_vec();
+        for m in Mode::ALL {
+            all.push(format!("eb mode {}", m.name()));
+        }
+        all.push("eb mode next".into());
+        for d in Dir::ALL {
+            all.push(format!("eb facing {}", d.name()));
+        }
+        all.extend(["eb facing auto", "eb facing next", "eb half auto", "eb half bottom", "eb half top", "eb half next"].map(String::from));
+        for c in all {
+            e.commands.push(Command::new(&c));
         }
     }
 
@@ -110,40 +416,79 @@ impl Hooks for EffortlessBuilding {
         let mut players = self.players.lock().unwrap_or_else(|p| p.into_inner());
         let state = players.entry(uuid).or_default();
         let text = match words.as_slice() {
+            ["eb", "menu"] => {
+                open_menu(host, uuid, state);
+                return Flow::Cancel;
+            }
+            ["eb", "mode", "next"] => {
+                state.mode = next_mode(state.mode);
+                state.first = None;
+                format!("Режим: {}", mode_word(state.mode))
+            }
             ["eb", "mode", name] => match Mode::parse(name) {
                 Some(mode) => {
                     state.mode = mode;
                     state.first = None;
-                    describe(state)
+                    format!("Режим: {}", mode_word(mode))
                 }
-                None => format!("Unknown mode {name}"),
+                None => format!("Неизвестный режим: {name}"),
             },
+            ["eb", "facing", "next"] => {
+                state.facing = nearest(state.facing);
+                format!("Направление: {}", facing_word(state.facing))
+            }
+            ["eb", "facing", "auto"] => {
+                state.facing = None;
+                "Направление: авто".to_string()
+            }
+            ["eb", "facing", name] => match Dir::parse(name) {
+                Some(d) => {
+                    state.facing = Some(d);
+                    format!("Направление: {}", dir_word(d))
+                }
+                None => format!("Неизвестное направление: {name}"),
+            },
+            ["eb", "half", name] => {
+                state.half = match *name {
+                    "next" => state.half.next(),
+                    "bottom" => Half::Bottom,
+                    "top" => Half::Top,
+                    _ => Half::Auto,
+                };
+                format!("Верх/низ: {}", half_word(state.half))
+            }
             ["eb", "hollow"] => {
                 state.hollow = true;
-                describe(state)
+                "Куб: полый".to_string()
             }
             ["eb", "fill"] => {
                 state.hollow = false;
-                describe(state)
+                "Куб: сплошной".to_string()
+            }
+            ["eb", "preview"] => {
+                state.preview = !state.preview;
+                format!("Предпросмотр: {}", on_off(state.preview))
+            }
+            ["eb", "sync"] => {
+                state.sync = !state.sync;
+                format!("Синхронизация с палкой отладки: {}", on_off(state.sync))
             }
             ["eb", "cancel"] => {
                 state.first = None;
-                "Point A cleared".to_string()
+                "Точка A сброшена".to_string()
             }
             ["eb", "undo"] => match state.last.take() {
-                Some(undo) => undo_build(host, player, undo),
-                None => "Nothing to undo".to_string(),
+                Some(build) => undo_build(host, player, build),
+                None => "Отменять нечего".to_string(),
             },
-            _ => format!(
-                "{}. /eb mode <line|wall|floor|cube|off>, /eb hollow, /eb fill, /eb undo, /eb cancel. Right-click two blocks with a block in hand.",
-                describe(state)
-            ),
+            _ => format!("{}\n{HELP}", describe(state)),
         };
         drop(players);
         reply(host, text);
         Flow::Cancel
     }
 
+    // ---- server: the clicks
     fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
         let HostSide::Server(host) = host else { return Flow::Continue };
         let click = event.click;
@@ -153,35 +498,57 @@ impl Hooks for EffortlessBuilding {
         let uuid = click.player;
         let mut players = self.players.lock().unwrap_or_else(|p| p.into_inner());
         let Some(state) = players.get_mut(&uuid) else { return Flow::Continue };
-        if state.mode == Mode::Off {
-            return Flow::Continue;
-        }
         let Some(player) = host.player(uuid) else { return Flow::Continue };
         let Some(stack) = click.stack else { return Flow::Continue };
         let item = stack.item().id(&*host);
+
+        // The debug stick: remember the block, the tick after compares it.
+        if item == DEBUG_STICK {
+            if state.sync && state.last.as_ref().is_some_and(|b| b.positions.contains(&click.pos)) {
+                if let Some(level) = player.level(&*host)
+                    && let Some(text) = level.block_state(&*host, click.pos).and_then(|s| host.block_state_string(s))
+                {
+                    state.stick = Some((click.pos, text));
+                }
+            }
+            return Flow::Continue;
+        }
+
+        if state.mode == Mode::Off {
+            return Flow::Continue;
+        }
         if player.entity().is_shift_key_down(&*host) == Some(true) {
             if state.first.take().is_some() {
-                say(host, player, "Point A cleared");
+                say(host, player, "Точка A сброшена");
             }
             return Flow::Continue;
         }
         let Some(dimension) = player.dimension(&*host).map(|d| d.to_string()) else { return Flow::Continue };
-        let at = [
-            click.pos[0] + click.hit.face[0],
-            click.pos[1] + click.hit.face[1],
-            click.pos[2] + click.hit.face[2],
-        ];
+        let Some(level) = player.level(&*host) else { return Flow::Continue };
+        let face = Dir::from_normal(click.hit.face);
+        let at = step(click.pos, face);
         *event.cancellation_result = InteractionResult::Success;
         let first = match state.first.take() {
             Some((a, d)) if d == dimension => a,
             _ => {
                 state.first = Some((at, dimension));
-                say(host, player, format!("Point A {} {} {} - click point B", at[0], at[1], at[2]));
+                say(host, player, format!("Точка A: {} {} {} — кликни точку B", at[0], at[1], at[2]));
                 return Flow::Cancel;
             }
         };
         let Some(positions) = shape(state.mode, first, at, state.hollow) else {
-            say(host, player, format!("Too big: at most {MAX_BLOCKS} blocks"));
+            say(host, player, format!("Слишком большая постройка: не больше {MAX_BLOCKS} блоков"));
+            return Flow::Cancel;
+        };
+        let entity = player.entity();
+        let ctx = Click {
+            face,
+            frac_y: click.hit.point[1] - click.hit.point[1].floor(),
+            look: Dir::from_look(entity.view_vector(&*host).unwrap_or([0.0, 0.0, 1.0])),
+            look_h: entity.direction(&*host).and_then(Dir::parse).unwrap_or(Dir::North),
+        };
+        let Some((block_state, block)) = build_state(&*host, &item, &ctx, state.facing, state.half) else {
+            say(host, player, "Этот предмет не ставится как блок");
             return Flow::Cancel;
         };
         let creative = matches!(player.game_mode(&*host), Some(GameMode::Creative));
@@ -193,35 +560,129 @@ impl Hooks for EffortlessBuilding {
                 .map(|slots| slots.iter().filter(|(_, s)| s.item().id(&*host) == item).map(|(_, s)| s.count()).sum())
                 .unwrap_or(0)
         };
-        let placed = place(host, &dimension, &item, &positions, in_hand);
+        let mut placed = Vec::new();
+        for &pos in &positions {
+            if placed.len() as u32 >= in_hand {
+                break;
+            }
+            if replaceable(&*host, level, pos) && player.place_block(host, level, pos, block_state, true).is_ok() {
+                placed.push(pos);
+            }
+        }
         if placed.is_empty() {
-            say(host, player, "Nothing placed: this item is not a block, or the spots are taken");
+            say(host, player, "Ничего не поставлено: места заняты или не хватает блоков");
             return Flow::Cancel;
         }
         if !creative {
             take_items(host, player, &item, placed.len() as u32);
         }
         let n = placed.len();
-        state.last = Some(Undo { dimension, block: item, positions: placed });
-        let short = if n < positions.len() { format!(" of {}", positions.len()) } else { String::new() };
-        say(host, player, format!("Placed {n}{short} blocks"));
+        state.last = Some(Build { dimension, block, item, positions: placed });
+        let of = if n < positions.len() { format!(" из {}", positions.len()) } else { String::new() };
+        say(host, player, format!("Поставлено блоков: {n}{of}"));
         Flow::Cancel
     }
-}
 
-/// Breaks what the last build placed (only blocks still of that kind) and returns the items.
-fn undo_build(host: &mut dyn ServerHost, player: PlayerRef, undo: Undo) -> String {
-    let Some(level) = player.level(&*host) else { return "Undo is not available here".to_string() };
-    let Some(name) = player.name(&*host) else { return "Undo is not available here".to_string() };
-    let mut removed = 0u32;
-    for [x, y, z] in undo.positions {
-        let still = level.block(&*host, [x, y, z]).map(|k| k.id(&*host)).is_some_and(|id| id == undo.block);
-        if still && host.commands().run_command(&format!("execute in {} run setblock {x} {y} {z} minecraft:air", undo.dimension)) {
-            removed += 1;
+    fn menu_clicked(&self, host: &mut dyn ServerHost, e: &mut MenuClickedEvent) {
+        let mut players = self.players.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = players.get_mut(&e.uuid) else { return };
+        if state.window != Some(e.window) {
+            return;
+        }
+        let mut message = None;
+        match e.slot {
+            10 => state.mode = Mode::Off,
+            11 => state.mode = Mode::Line,
+            12 => state.mode = Mode::Wall,
+            13 => state.mode = Mode::Floor,
+            14 => state.mode = Mode::Cube,
+            15 => state.hollow = !state.hollow,
+            19 => state.facing = nearest(state.facing),
+            20 => state.half = state.half.next(),
+            21 => state.preview = !state.preview,
+            22 => state.sync = !state.sync,
+            23 => {
+                if let (Some(build), Some(player)) = (state.last.take(), host.player(e.uuid)) {
+                    message = Some(undo_build(host, player, build));
+                } else {
+                    message = Some("Отменять нечего".to_string());
+                }
+            }
+            26 => {
+                host.close_menu(e.uuid);
+                return;
+            }
+            _ => return,
+        }
+        if matches!(e.slot, 10..=14) {
+            state.first = None;
+        }
+        let items = menu_items(&*host, state);
+        let _ = host.menu_set_items(e.uuid, e.window, items);
+        drop(players);
+        if let (Some(text), Some(player)) = (message, host.player(e.uuid)) {
+            say(host, player, text);
         }
     }
-    if removed > 0 && !matches!(player.game_mode(&*host), Some(GameMode::Creative)) {
-        host.commands().run_command(&format!("give {name} {} {removed}", undo.block));
+
+    // ---- server: the preview and the debug stick, every tick
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
+        if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
+            return;
+        }
+        let refresh = {
+            let mut t = self.tick.lock().unwrap_or_else(|p| p.into_inner());
+            *t += 1;
+            *t % 5 == 0
+        };
+        let mut players = self.players.lock().unwrap_or_else(|p| p.into_inner());
+        for (&uuid, state) in players.iter_mut() {
+            let Some(player) = host.player(uuid) else { continue };
+            if let Some((at, before)) = state.stick.take()
+                && let Some(text) = sync_stick(host, player, state, at, &before)
+            {
+                say(host, player, text);
+            }
+            if !refresh || state.mode == Mode::Off || !state.preview {
+                continue;
+            }
+            let Some(held) = LivingRef::new(player.entity()).hand_item(&*host, Hand::Main) else { continue };
+            if held.item().id(&*host) == DEBUG_STICK {
+                continue;
+            }
+            let (Some(level), Some(dim), Some(name)) = (player.level(&*host), player.dimension(&*host).map(|d| d.to_string()), player.name(&*host)) else {
+                continue;
+            };
+            let entity = player.entity();
+            let (Some(eye), Some(view)) = (entity.eye_position(&*host), entity.view_vector(&*host)) else { continue };
+            let end = [eye[0] + view[0] * REACH, eye[1] + view[1] * REACH, eye[2] + view[2] * REACH];
+            let Some(hit) = level.clip(&*host, eye, end, ClipBlock::Outline, ClipFluid::None) else { continue };
+            if hit.miss {
+                continue;
+            }
+            let target = step(hit.block, face_dir(hit.face));
+            let mut points = vec![target];
+            if let Some((a, d)) = &state.first
+                && *d == dim
+                && let Some(all) = shape(state.mode, *a, target, state.hollow)
+            {
+                let stride = all.len().div_ceil(PREVIEW_POINTS).max(1);
+                points = all.into_iter().step_by(stride).collect();
+                host.commands().run_command(&format!(
+                    "execute in {dim} run particle minecraft:happy_villager {} {} {} 0 0 0 0 3 force {name}",
+                    f64::from(a[0]) + 0.5,
+                    f64::from(a[1]) + 0.5,
+                    f64::from(a[2]) + 0.5
+                ));
+            }
+            for [x, y, z] in points {
+                host.commands().run_command(&format!(
+                    "execute in {dim} run particle minecraft:end_rod {} {} {} 0 0 0 0 1 force {name}",
+                    f64::from(x) + 0.5,
+                    f64::from(y) + 0.5,
+                    f64::from(z) + 0.5
+                ));
+            }
+        }
     }
-    format!("Removed {removed} blocks")
 }

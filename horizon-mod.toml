@@ -3,8 +3,8 @@
 # or install the .hmod from the releases page.
 id = "effortless_building"
 name = "Effortless Building (unofficial Horizon port)"
-version = "0.1.0"
-description = "Build lines, walls, floors and boxes with two clicks. An unofficial, independent Horizon port of Effortless Building's build modes."
+version = "0.2.0"
+description = "Build lines, walls, floors and boxes with two clicks, with the right orientation, any block, a particle preview, a menu and keys. An unofficial, independent Horizon port of Effortless Building."
 authors = ["Perricheno"]
 license = "LGPL-3.0-only"
 api = "0.2"
