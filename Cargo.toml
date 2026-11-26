@@ -1,0 +1,9 @@
+[package]
+name = "mod-effortless-building"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+
+[dependencies]
+# The pinned SDK's API crate, fetched into .horizon/sdk/ by the launcher's native build.
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
