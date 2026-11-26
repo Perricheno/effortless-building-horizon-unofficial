@@ -34,24 +34,36 @@ const KEYS: [(&str, &str, &str); 4] = [
 /// The radial menu: its key, and its sectors (icon, label, the command a pick sends).
 const RADIAL_KEY: &str = "key.keyboard.left.alt";
 const SECTORS: [(&str, &str, &str); 8] = [
-    ("barrier", "Выкл", "eb mode off"),
+    ("barrier", "Обычное строительство (выкл)", "eb mode off"),
+    ("oak_planks", "Обычный + (зеркало и массив)", "eb mode single"),
     ("blaze_rod", "Линия", "eb mode line"),
     ("bricks", "Стена", "eb mode wall"),
     ("smooth_stone_slab", "Пол", "eb mode floor"),
     ("stone", "Куб", "eb mode cube"),
     ("clock", "Круг", "eb mode circle"),
     ("snowball", "Шар", "eb mode sphere"),
-    ("glass", "Полый / сплошной", "eb shell"),
 ];
-/// The buttons beside the ring (icon, label, command); they act and leave the menu open.
-const PANEL: [(&str, &str, &str); 6] = [
+/// The buttons left of the ring, two rows of three (icon, label, command); they act and the menu stays.
+const LEFT: [(&str, &str, &str); 6] = [
     ("debug_stick", "Все настройки (меню)", "eb menu"),
-    ("tnt", "Отменить постройку", "eb undo"),
-    ("spyglass", "Предпросмотр", "eb preview"),
+    ("tnt", "Отменить", "eb undo"),
+    ("repeater", "Повторить", "eb redo"),
+    ("glass_pane", "Зеркало", "eb mirror next"),
     ("compass", "Направление", "eb facing next"),
     ("oak_stairs", "Верх / низ", "eb half next"),
-    ("glass_pane", "Зеркало", "eb mirror next"),
 ];
+const FILL: [(&str, &str, &str); 2] = [("stone", "Заливка: полная", "eb fill full"), ("glass", "Заливка: полая", "eb fill hollow")];
+const CUBE_FILL: [(&str, &str, &str); 3] =
+    [("stone", "Куб: полный", "eb fill full"), ("glass", "Куб: полый", "eb fill hollow"), ("iron_bars", "Куб: каркас", "eb fill skeleton")];
+
+/// The options a mode has, shown right of the ring while it is the one in view.
+fn options_of(sector: usize) -> &'static [(&'static str, &'static str, &'static str)] {
+    match sector {
+        3 | 4 | 6 | 7 => &FILL,
+        5 => &CUBE_FILL,
+        _ => &[],
+    }
+}
 
 /// What the radial menu's screen shares between the render, the mouse and the tick.
 #[derive(Default)]
@@ -59,17 +71,18 @@ struct Radial {
     /// Alt was down when it opened: letting go picks the sector under the mouse.
     hold: bool,
     hover: Option<usize>,
-    /// The panel button under the mouse.
-    hover_panel: Option<usize>,
-    /// Where the panel's buttons were drawn last frame.
-    panel: Vec<[f32; 4]>,
+    /// The sector whose options are shown on the right.
+    options_for: Option<usize>,
+    /// The side buttons as drawn last frame: where, and what they do.
+    buttons: Vec<([f32; 4], &'static (&'static str, &'static str, &'static str))>,
+    hover_button: Option<usize>,
     /// The screen is to close now, with this pick (if any).
     close: Option<Option<usize>>,
-    /// Commands the panel asked for.
+    /// Commands the side buttons asked for.
     send: Vec<&'static str>,
 }
 
-static RADIAL: Mutex<Radial> = Mutex::new(Radial { hold: false, hover: None, hover_panel: None, panel: Vec::new(), close: None, send: Vec::new() });
+static RADIAL: Mutex<Radial> = Mutex::new(Radial { hold: false, hover: None, options_for: None, buttons: Vec::new(), hover_button: None, close: None, send: Vec::new() });
 
 fn radial() -> std::sync::MutexGuard<'static, Radial> {
     RADIAL.lock().unwrap_or_else(|p| p.into_inner())
@@ -115,6 +128,8 @@ impl PreviewMode {
 struct State {
     mode: Mode,
     hollow: bool,
+    /// A cube of edges only.
+    skeleton: bool,
     facing: Facing,
     half: Half,
     preview: PreviewMode,
@@ -127,6 +142,8 @@ struct State {
     first: Option<([i32; 3], String)>,
     /// The last build, for `/eb undo` and the debug-stick sync.
     last: Option<Build>,
+    /// What `/eb undo` took back, for `/eb redo`.
+    redo: Option<Build>,
     /// A debug stick used on this block, with its state string before.
     stick: Option<([i32; 3], String)>,
     window: Option<i32>,
@@ -137,6 +154,7 @@ impl Default for State {
         State {
             mode: Mode::Off,
             hollow: false,
+            skeleton: false,
             facing: None,
             half: Half::Auto,
             preview: PreviewMode::Ghost,
@@ -146,6 +164,7 @@ impl Default for State {
             session: Session::new(Kind::Single),
             first: None,
             last: None,
+            redo: None,
             stick: None,
             window: None,
         }
@@ -160,10 +179,15 @@ impl State {
     }
 
     fn options(&self) -> ModeOptions {
-        if self.hollow {
-            ModeOptions { fill: Fill::Hollow, cube_fill: CubeFill::Hollow }
-        } else {
-            ModeOptions::default()
+        ModeOptions {
+            fill: if self.hollow { Fill::Hollow } else { Fill::Full },
+            cube_fill: if self.skeleton {
+                CubeFill::Skeleton
+            } else if self.hollow {
+                CubeFill::Hollow
+            } else {
+                CubeFill::Full
+            },
         }
     }
 }
@@ -187,6 +211,8 @@ struct Build {
     /// The item that paid for it.
     item: String,
     positions: Vec<[i32; 3]>,
+    /// The state each position was given, to build it again.
+    states: Vec<BlockState>,
 }
 
 #[derive(Default)]
@@ -261,7 +287,7 @@ fn describe(s: &State) -> String {
 
 const HELP: &str = "/eb menu, /eb mode <line|wall|floor|cube|circle|sphere|off|next>, /eb facing <auto|up|down|north|south|east|west|next>, \
 /eb half <auto|bottom|top|next>, /eb mirror <x|y|z|off>, /eb array <число> <dx> <dy> <dz>, /eb array off, \
-/eb hollow, /eb fill, /eb preview, /eb sync, /eb undo, /eb cancel. Круг и шар: A — центр, B — край. \
+/eb fill <full|hollow|skeleton>, /eb undo, /eb redo, /eb preview, /eb sync, /eb undo, /eb cancel. Круг и шар: A — центр, B — край. \
 Два клика правой кнопкой блоком в руке строят фигуру.";
 
 // ------------------------------------------------------------------ helpers
@@ -392,20 +418,59 @@ fn take_items(host: &mut dyn ServerHost, player: PlayerRef, item: &str, count: u
 }
 
 /// Breaks what `build` placed (only blocks still of that kind) and gives the items back.
-fn undo_build(host: &mut dyn ServerHost, player: PlayerRef, build: Build) -> String {
-    let Some(level) = player.level(&*host) else { return "Отмена здесь недоступна".to_string() };
-    let Some(name) = player.name(&*host) else { return "Отмена здесь недоступна".to_string() };
-    let mut removed = 0u32;
-    for [x, y, z] in build.positions {
+/// Returns the build, for `redo`, with the blocks that really went.
+fn undo_build(host: &mut dyn ServerHost, player: PlayerRef, build: Build) -> (String, Option<Build>) {
+    let Some(level) = player.level(&*host) else { return ("Отмена здесь недоступна".to_string(), None) };
+    let Some(name) = player.name(&*host) else { return ("Отмена здесь недоступна".to_string(), None) };
+    let mut removed = Vec::new();
+    let mut states = Vec::new();
+    for (i, &[x, y, z]) in build.positions.iter().enumerate() {
         let still = level.block(&*host, [x, y, z]).map(|k| k.id(&*host)).is_some_and(|id| id == build.block);
         if still && host.commands().run_command(&format!("execute in {} run setblock {x} {y} {z} minecraft:air", build.dimension)) {
-            removed += 1;
+            removed.push([x, y, z]);
+            states.extend(build.states.get(i).copied());
         }
     }
-    if removed > 0 && !matches!(player.game_mode(&*host), Some(GameMode::Creative)) {
-        host.commands().run_command(&format!("give {name} {} {removed}", build.item));
+    let n = removed.len();
+    if n > 0 && !matches!(player.game_mode(&*host), Some(GameMode::Creative)) {
+        host.commands().run_command(&format!("give {name} {} {n}", build.item));
     }
-    format!("Убрано блоков: {removed}")
+    let text = format!("Убрано блоков: {n}");
+    let redo = (n > 0 && states.len() == n).then(|| Build { positions: removed, states, ..build });
+    (text, redo)
+}
+
+/// Builds `build` again, as it was.
+fn redo_build(host: &mut dyn ServerHost, player: PlayerRef, build: Build) -> (String, Option<Build>) {
+    let Some(level) = player.level(&*host) else { return ("Повтор здесь недоступен".to_string(), None) };
+    let creative = matches!(player.game_mode(&*host), Some(GameMode::Creative));
+    let in_hand: u32 = if creative {
+        u32::MAX
+    } else {
+        player
+            .inventory_slots(&*host)
+            .map(|slots| slots.iter().filter(|(_, s)| s.item().id(&*host) == build.item).map(|(_, s)| s.count()).sum())
+            .unwrap_or(0)
+    };
+    let mut positions = Vec::new();
+    let mut states = Vec::new();
+    for (i, &pos) in build.positions.iter().enumerate() {
+        if positions.len() as u32 >= in_hand {
+            break;
+        }
+        let Some(&st) = build.states.get(i) else { break };
+        if replaceable(&*host, level, pos) && player.place_block(host, level, pos, st, true).is_ok() {
+            positions.push(pos);
+            states.push(st);
+        }
+    }
+    if positions.is_empty() {
+        return ("Повторять нечего: места заняты или не хватает блоков".to_string(), None);
+    }
+    if !creative {
+        take_items(host, player, &build.item, positions.len() as u32);
+    }
+    (format!("Поставлено блоков: {}", positions.len()), Some(Build { positions, states, ..build }))
 }
 
 /// Copies the properties the debug stick changed on `at` to every block of the last build.
@@ -555,6 +620,7 @@ fn finish_build(
     // A reflected block faces the mirrored way; one that can't be mirrored is placed as it is.
     let mirror_state = state.mirror.and_then(|m| mirrored_state(&*host, &block, &props, m.axis));
     let mut placed = Vec::new();
+    let mut states = Vec::new();
     for &(pos, mirrored) in &positions {
         if placed.len() as u32 >= in_hand {
             break;
@@ -562,6 +628,7 @@ fn finish_build(
         let chosen = if mirrored != 0 { mirror_state.unwrap_or(block_state) } else { block_state };
         if replaceable(&*host, level, pos) && player.place_block(host, level, pos, chosen, true).is_ok() {
             placed.push(pos);
+            states.push(chosen);
         }
     }
     if placed.is_empty() {
@@ -572,7 +639,8 @@ fn finish_build(
         take_items(host, player, item, placed.len() as u32);
     }
     let n = placed.len();
-    state.last = Some(Build { dimension, block, item: item.to_string(), positions: placed });
+    state.redo = None;
+    state.last = Some(Build { dimension, block, item: item.to_string(), positions: placed, states });
     let of = if n < positions.len() { format!(" из {}", positions.len()) } else { String::new() };
     say(host, player, format!("Поставлено блоков: {n}{of}"));
 }
@@ -706,18 +774,38 @@ impl Hooks for EffortlessBuilding {
         let size = event.draw.size();
         let center = [size[0] / 2.0, size[1] / 2.0];
         let ring = Ring { center, inner: 38.0, outer: 104.0, count: SECTORS.len() };
-        // The buttons beside the ring: two columns of three.
+        // The side buttons: the left block (two rows of three) and, on the right, the options of
+        // the mode in view.
         let cell = 30.0;
-        let panel: Vec<[f32; 4]> = (0..PANEL.len())
-            .map(|i| [center[0] - 104.0 - 24.0 - 2.0 * cell + (i % 2) as f32 * (cell + 4.0), center[1] - 1.5 * cell + (i / 2) as f32 * (cell + 4.0), cell, cell])
-            .collect();
-        let hover_panel = panel.iter().position(|r| mouse[0] >= r[0] && mouse[0] < r[0] + r[2] && mouse[1] >= r[1] && mouse[1] < r[1] + r[3]);
-        let hover = if hover_panel.is_some() { None } else { ring.hovered(mouse) };
+        let gap = 4.0;
+        let mut buttons: Vec<([f32; 4], &'static (&'static str, &'static str, &'static str))> = Vec::new();
+        for (i, b) in LEFT.iter().enumerate() {
+            let x = center[0] - ring.outer - 22.0 - 3.0 * cell - 2.0 * gap + (i % 3) as f32 * (cell + gap);
+            let y = center[1] - cell - gap / 2.0 + (i / 3) as f32 * (cell + gap);
+            buttons.push(([x, y, cell, cell], b));
+        }
+        let options_for = {
+            let r = radial();
+            r.options_for
+        };
+        let shown = options_for.map_or(&[][..], options_of);
+        for (i, b) in shown.iter().enumerate() {
+            let x = center[0] + ring.outer + 22.0;
+            let y = center[1] - shown.len() as f32 * (cell + gap) / 2.0 + i as f32 * (cell + gap);
+            buttons.push(([x, y, cell, cell], b));
+        }
+        let hover_button = buttons.iter().position(|(r, _)| mouse[0] >= r[0] && mouse[0] < r[0] + r[2] && mouse[1] >= r[1] && mouse[1] < r[1] + r[3]);
+        let hover = if hover_button.is_some() { None } else { ring.hovered(mouse) };
         {
             let mut r = radial();
             r.hover = hover;
-            r.hover_panel = hover_panel;
-            r.panel = panel.clone();
+            if let Some(h) = hover
+                && !options_of(h).is_empty()
+            {
+                r.options_for = Some(h);
+            }
+            r.hover_button = hover_button;
+            r.buttons = buttons.clone();
         }
         let draw = &mut *event.draw;
         for (i, (item, _, _)) in SECTORS.iter().enumerate() {
@@ -730,18 +818,17 @@ impl Hooks for EffortlessBuilding {
                 draw.item(key, [at[0] - 14.0, at[1] - 14.0], 28.0);
             }
         }
-        for (i, (item, _, _)) in PANEL.iter().enumerate() {
-            let r = panel[i];
-            let color = if hover_panel == Some(i) { 0xF04A8DF0 } else { 0xC0303848 };
-            draw.fill(r, color);
+        for (i, (rect, (item, _, _))) in buttons.iter().enumerate() {
+            let color = if hover_button == Some(i) { 0xF04A8DF0 } else { 0xC0303848 };
+            draw.fill(*rect, color);
             if let Some(key) = Identifier::parse(&format!("minecraft:{item}")).ok().and_then(|id| host.item_key(&id)) {
-                draw.item(key, [r[0] + 5.0, r[1] + 5.0], 20.0);
+                draw.item(key, [rect[0] + 5.0, rect[1] + 5.0], 20.0);
             }
         }
         let label = hover
             .and_then(|i| SECTORS.get(i))
             .map(|(_, name, _)| *name)
-            .or_else(|| hover_panel.and_then(|i| PANEL.get(i)).map(|(_, name, _)| *name))
+            .or_else(|| hover_button.and_then(|i| buttons.get(i)).map(|(_, (_, name, _))| *name))
             .unwrap_or("Effortless Building");
         let width = draw.text_width(label);
         draw.text(label, [center[0] - width / 2.0, center[1] - 4.0], 0xFFFFFFFF, true);
@@ -753,8 +840,8 @@ impl Hooks for EffortlessBuilding {
         }
         let mut r = radial();
         if event.button == 0 {
-            if let Some(i) = r.hover_panel {
-                if let Some((_, _, command)) = PANEL.get(i) {
+            if let Some(i) = r.hover_button {
+                if let Some((_, (_, _, command))) = r.buttons.get(i).copied() {
                     r.send.push(command);
                     // The chest menu opens over this screen: leave it.
                     if *command == "eb menu" {
@@ -776,7 +863,7 @@ impl Hooks for EffortlessBuilding {
 
     // ---- server: commands
     fn register_commands(&self, _: &mut dyn ServerHost, e: &mut RegisterCommandsEvent<'_>) {
-        let mut all: Vec<String> = ["eb", "eb menu", "eb hollow", "eb fill", "eb preview", "eb sync", "eb undo", "eb cancel"]
+        let mut all: Vec<String> = ["eb", "eb menu", "eb hollow", "eb fill", "eb fill full", "eb fill hollow", "eb fill skeleton", "eb redo", "eb preview", "eb sync", "eb undo", "eb cancel"]
             .map(String::from)
             .to_vec();
         for m in Mode::ALL {
@@ -896,13 +983,20 @@ impl Hooks for EffortlessBuilding {
                     _ => "Массив: число копий от 1 до 64, затем шаг по x, y, z".to_string(),
                 }
             }
+            ["eb", "fill", kind] => {
+                state.hollow = matches!(*kind, "hollow" | "skeleton");
+                state.skeleton = *kind == "skeleton";
+                format!("Заливка: {}", match *kind { "hollow" => "полая", "skeleton" => "каркас", _ => "полная" })
+            }
             ["eb", "hollow"] => {
                 state.hollow = true;
-                "Куб, круг и шар: полые".to_string()
+                state.skeleton = false;
+                "Заливка: полая".to_string()
             }
             ["eb", "fill"] => {
                 state.hollow = false;
-                "Куб, круг и шар: сплошные".to_string()
+                state.skeleton = false;
+                "Заливка: полная".to_string()
             }
             ["eb", "preview"] => {
                 state.preview = state.preview.next();
@@ -917,8 +1011,20 @@ impl Hooks for EffortlessBuilding {
                 "Точка A сброшена".to_string()
             }
             ["eb", "undo"] => match state.last.take() {
-                Some(build) => undo_build(host, player, build),
+                Some(build) => {
+                    let (text, redo) = undo_build(host, player, build);
+                    state.redo = redo;
+                    text
+                }
                 None => "Отменять нечего".to_string(),
+            },
+            ["eb", "redo"] => match state.redo.take() {
+                Some(build) => {
+                    let (text, last) = redo_build(host, player, build);
+                    state.last = last;
+                    text
+                }
+                None => "Повторять нечего".to_string(),
             },
             _ => format!("{}\n{HELP}", describe(state)),
         };
@@ -1061,7 +1167,9 @@ impl Hooks for EffortlessBuilding {
             22 => state.sync = !state.sync,
             23 => {
                 if let (Some(build), Some(player)) = (state.last.take(), host.player(e.uuid)) {
-                    message = Some(undo_build(host, player, build));
+                    let (text, redo) = undo_build(host, player, build);
+                    state.redo = redo;
+                    message = Some(text);
                 } else {
                     message = Some("Отменять нечего".to_string());
                 }

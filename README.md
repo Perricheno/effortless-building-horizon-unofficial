@@ -4,7 +4,7 @@
 (автор Requios) на [Horizon](https://playhorizon.dev) 26.3, нативный мод на Rust. Автор оригинала к нему
 не причастен. Лицензия — **LGPL-3.0-only**, как у оригинала. Весь текст в игре — на русском.
 
-> **Статус:** версия 0.5.0 компилируется с SDK Horizon, а геометрия и правила ориентации покрыты тестами,
+> **Статус:** версия 0.5.1 компилируется с SDK Horizon, а геометрия и правила ориентации покрыты тестами,
 > но **в запущенной игре мод ещё не проверялся**. Возможны шероховатости.
 
 ## Что умеет
@@ -20,7 +20,7 @@
   кликнутой грани, плиты и ступени «верх/низ» по месту клика), но направление можно задать самому:
   `/eb facing up` и поршни пойдут вверх, даже если ты смотришь вниз. То же для «верх/низ» (`/eb half`).
 - **Предпросмотр**: полупрозрачные «призраки» фигуры показываются в мире, пока ты целишься (зелёные блоки, жёлтый — точка A). `/eb preview` переключает: призраки, частицы, выкл. Работает в одиночном мире.
-- **Круговое меню («пончик»)**: зажми **Alt**, наведи мышь на сектор и отпусти (или кликни). Секторы: режимы, полый/сплошной, направление, верх/низ, зеркало, отмена.
+- **Круговое меню («пончик»)** как у оригинала: зажми **Alt**, наведи на режим и отпусти (или кликни). В кольце режимы (обычный, обычный +, линия, стена, пол, куб, круг, шар). Слева две строки кнопок: меню, отмена, повтор / зеркало, направление, верх-низ. Справа параметры режима (заливка: полная, полая, каркас у куба). Иконки — предметы, а не картинки оригинала.
 - **Меню-сундук**: `/eb menu` или клавиша **B**.
 - **Зеркало** (`/eb mirror <x|y|z|off>`: плоскость проходит через блок, на котором ты стоишь) и **массив** (`/eb array <число> <dx> <dy> <dz>`): постройка повторяется и отражается, а направления отражённых блоков зеркалятся.
 - **Клавиши** (меняются в настройках управления): **Alt** круговое меню, **B** меню-сундук, **R** следующий режим,
@@ -39,7 +39,8 @@
 | `/eb shell` | Переключает полый/сплошной |
 | `/eb facing <auto\|up\|down\|north\|south\|east\|west\|next>` | Направление блоков |
 | `/eb half <auto\|bottom\|top\|next>` | Верх или низ у ступеней, плит, люков |
-| `/eb hollow`, `/eb fill` | Куб полый или сплошной |
+| `/eb fill <full\|hollow\|skeleton>` | Заливка стены, пола, куба (каркас только у куба) |
+| `/eb redo` | Повторяет отменённую постройку |
 | `/eb preview`, `/eb sync` | Предпросмотр и синхронизация с палкой отладки |
 | `/eb undo`, `/eb cancel` | Отмена постройки, сброс точки A |
 
@@ -81,7 +82,7 @@ An **unofficial** port of [Effortless Building](https://github.com/Requios/effor
 Requios) to Horizon 26.3, as a native Rust mod. Not made or endorsed by the original author. **LGPL-3.0-only.**
 In-game text is Russian.
 
-**Status:** 0.5.0 compiles against Horizon's SDK and its geometry and facing rules are unit-tested, but it
+**Status:** 0.5.1 compiles against Horizon's SDK and its geometry and facing rules are unit-tested, but it
 has **not been tried in a running game yet**.
 
 Line, floor, wall, cube and single modes carried over from the original's Java rule for rule (the first click is a block, the later points are where your look meets a plane through the earlier ones; circle and sphere are still my own), any block including other mods' (the block comes from the
